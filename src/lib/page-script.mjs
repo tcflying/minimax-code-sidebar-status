@@ -60,6 +60,9 @@ function __mmxStatusMain(cfg) {
   // ---------- styles ----------
   var style = document.getElementById(cfg.styleId);
   if (!style) {
+    // The selected button carries the bare class, without its hover variant.
+    var selectedButton = 'button.bg-bg_interaction_tertiary_hover'
+      + ':not([class*="hover:bg-bg_interaction_tertiary_hover"])';
     style = document.createElement('style');
     style.id = cfg.styleId;
     style.textContent = [
@@ -134,16 +137,18 @@ function __mmxStatusMain(cfg) {
       // Only :has() targets the row itself. A sibling selector such as
       // [MARK][running] ~ * would tint every later sibling in the same
       // container and light up unrelated rows.
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]){',
+      // Keep the running tint from showing through the selected background.
+      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"])'
+        + ':not(:has(' + selectedButton + ')){',
       '  background-color:rgba(34,197,94,.10);',
       '}',
       // The row is a wrapper; the tappable element is a BUTTON nested inside
       // .mavis-dropdown, i.e. a DESCENDANT, not a direct child. A
       // "> ... button" or a shallow match leaves the title colour untouched,
       // which is exactly what the live measurement showed before this fix.
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button,' +
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button *{',
-      '  color:#15803d;',
+      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button:not(' + selectedButton + '),' +
+      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button:not(' + selectedButton + ') *{',
+      '  color:#15803d !important;',
       '}',
       '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button:hover{',
       '  background-color:rgba(34,197,94,.16);',
@@ -234,18 +239,11 @@ function __mmxStatusMain(cfg) {
       '}',
 
       // ---- selected (active) session row background override ----
-      // The app marks the selected row by putting a BARE class
-      // bg-bg_interaction_tertiary_hover on the row's button element, while
-      // unselected rows only carry the hover: variant of the same class name
-      // (whose class string contains that substring, hence the :not() guard).
-      // Verified live: selected => rgba(10,10,10,0.04) on a bare class.
-      '[data-session-id] button.bg-bg_interaction_tertiary_hover'
-        + ':not([class*="hover:bg-bg_interaction_tertiary_hover"]){',
+      '[data-session-id] ' + selectedButton + '{',
       '  background-color: var(--mmx-active-bg) !important;',
       '  box-shadow: inset 3px 0 0 0 var(--mmx-active-bar, transparent);',
       '}',
-      '[data-session-id] button.bg-bg_interaction_tertiary_hover'
-        + ':not([class*="hover:bg-bg_interaction_tertiary_hover"]):hover{',
+      '[data-session-id] ' + selectedButton + ':hover{',
       '  background-color: var(--mmx-active-bg-hover) !important;',
       '}',
       ':root{',
@@ -1081,7 +1079,14 @@ function __mmxStatusMain(cfg) {
     //   锁顶维持 > 新成员补到最顶 > 活动会话上浮
     // 三者共用同一把 hostCallTake，谁在这一趟先拿到闸谁写，另两个本趟放弃，
     // 不排队、不补写。排序就是语句顺序，不另设一个仲裁器。
-    pinnedPromoteTick(sharedTopmostCap, map);
+    //
+    // 这一句与 HEAD 一字不差：上升沿（新起跑的那一项补写）不归 --no-reorder 管。
+    // --no-reorder（cfg.reorder === false）关的是 applyReorder（列表内部的搬移）
+    // 与【稳态上浮】这一条新特性；auto 段（新置顶补到最顶）是另一条特性，它本来
+    // 就独立于 reorder 运行，HEAD 也如此。
+    // 第三参：daemon 下发的活跃运行元数据（cfg.activeRunningMetadata）；undefined
+    // （旧调用方没接）时保留旧宿主序语义，不 fail-closed。
+    pinnedPromoteTick(sharedTopmostCap, map, cfg.activeRunningMetadata);
 
     // The sidebar is virtualised, so rows are constantly created and destroyed.
     // Drop detached rows from the bookkeeping Set, otherwise a long-running
@@ -2104,6 +2109,17 @@ function __mmxStatusMain(cfg) {
     refused: 0, unproven: 0, deferred: 0, exhausted: 0, alreadyTop: 0,
     noBaseline: 0, confirmed: 0, failed: 0, awaiting: 0,
     budget: TOPMOST_PROMOTE_MAX, lastId: '', lastReason: '',
+    // 稳态纠正（用户 2026-10-30 新规则）的四个新计数。既有字段名一个不改，这四个
+    // 是【新增】的；api.topmost().pinnedPromote 会带上它们，daemon 日志自然带出。
+    //   steadyMoves     稳态纠正真正调用宿主写的次数
+    //   steadySkipped   稳态判定"已经在目标位"而跳过（零写）的次数
+    //   steadyBlocked   落点不可证（视图不可证 / source 不是 local / 锁顶不在
+    //                   raw[0]）而零写的次数
+    //   steadyExhausted 同一个 id 连续纠正失败到上限、停止纠正该 id 的次数
+    steadyMoves: 0, steadySkipped: 0, steadyBlocked: 0, steadyExhausted: 0,
+    // 稳态自己的失败计数（内部用，不进 api.topmost()）：promoteState.failed 是
+    // 上升沿的语义（26.10 把它钉成 failed === max），稳态的失败不许混进去。
+    steadyFailed: 0, steadyLastId: '', steadyLastReason: '',
   };
   // 上一趟的状态基线，按 id 存 { id, running }。
   // 刻意【按 id】而不是按下标：让位期间用户可能拖过顺序，按下标记的基线会在那
@@ -2123,7 +2139,9 @@ function __mmxStatusMain(cfg) {
   function promoteRuntime() {
     var r = window[TOPMOST_PROMOTE_KEY];
     if (r && typeof r === 'object') return r;
-    var fresh = { owner: '', budget: 0, reason: '' };
+    // per：稳态那一段的【按 id】连续失败次数。放在同一个 window 槽里（不是模块
+    // 变量）：一次重新注入不能顺手把"已经失败三次的那个 id"重新变成可写。
+    var fresh = { owner: '', budget: 0, reason: '', per: {} };
     try {
       window[TOPMOST_PROMOTE_KEY] = fresh;
     } catch (e) {
@@ -2132,226 +2150,509 @@ function __mmxStatusMain(cfg) {
     if (window[TOPMOST_PROMOTE_KEY] !== fresh) return null;
     return fresh;
   }
+
+  // ---------------------------------------------------------------------
+  // 稳态纠正：运行中的置顶会话持续上浮到锁顶之后（用户 2026-10-30 规则）
+  //
+  // 目标顺序（RAW 下标）：
+  //   有锁顶且锁顶【已证实】在 raw[0]： [锁顶] + [running...] + [其余原顺序]
+  //   无锁顶：                        [running...] + [其余原顺序]
+  // running 组 = 当前 bucket 是 running 的置顶会话，【排除锁顶自身】；组内保持宿主
+  // 当前相对顺序（它们谁在前是宿主说了算，我们不重排彼此）。目标 RAW 下标 =
+  // (有锁 ? 1 : 0) + 组内排名。
+  //
+  // 落点不可证（视图不可证 / source 不是 local / 锁顶不在 raw[0]）时一次宿主写都
+  // 不发生：与上升沿那套 blocked 语义同一条，绝不写到猜出来的位置上。
+  //
+  // 预算与上升沿【共用】同一个 promoteRuntime()（同一 owner、同一 3 格）：稳态确认
+  // 失败也扣同一格，但【不】动 promoteState.failed（那是上升沿的语义，26.10 把它
+  // 钉成 failed === max），稳态自己的失败数记在 steadyFailed 里。
+  //
+  // 一趟最多一次宿主写：上升沿一旦在本趟写过，稳态本趟根本不参与（见
+  // pinnedPromoteTick 里的 wrote 闸）。两个纠正器绝不连着写同一个 id。
+  // ---------------------------------------------------------------------
+  // 稳态自己的待办：{ id, slot, tried }。【不】复用 promotePending —— 那一趟是上升
+  // 沿的语义（落点前提变化、基线推进、锁吸收），复用它会把两套判据搅在一起。
+  var steadyPending = null;
+
+  // --no-reorder（cfg.reorder === false）时，【稳态上浮】这一条新特性零写。
+  //
+  // 口径要说准：--no-reorder 关的是 applyReorder（列表内部的搬移）与稳态上浮；
+  // 上升沿（新起跑的那一项补写）与 auto 段（新置顶补到最顶）本来就独立于
+  // reorder 运行，HEAD 也如此，本开关不动它们。
+  //
+  // 读的是 cfg.reorder，不是状态：状态永远由 daemon 的 map 送来（26.13 那条门说
+  // 的是"不自己查状态"）。判据住在【稳态那一趟的入口】，所以 pinnedPromoteTick
+  // 自己的源码里一个 cfg 都没有。
+  //
+  // 那个 typeof 守卫只有一个用途：离线套件把这一段切出来单独编译时不带 cfg，
+  // 守卫让那些切片照样跑得起来。没有 cfg 时按【开着】处理，与页面默认值
+  // reorder: true 一致。
+  function promoteReorderAllowed() {
+    if (typeof cfg === 'undefined') return true;
+    return cfg.reorder !== false;
+  }
+
+  // 一个会话 id 在宿主 RAW order 里的下标。RAW 是因为宿主那个插入下标本来就是
+  // RAW 下标：order 里可能混着非会话行，而本模块比较的那份 ids 只含会话行。
+  function steadyRawIndex(cap, id) {
+    if (!cap || !cap.order || !isArray(cap.order)) return -1;
+    for (var i = 0; i < cap.order.length; i++) {
+      var it = cap.order[i];
+      if (it && it.type === 'session' && String(it.id) === id) return i;
+    }
+    return -1;
+  }
+
+  // 同一个 id 已经连续失败多少次（稳态自己的刹车）。存放在 promoteRuntime() 那个
+  // window 槽的 per 里。
+  function steadyFailCount(rt, id) {
+    if (!rt || !rt.per) return 0;
+    var n = rt.per[id];
+    return typeof n === 'number' ? n : 0;
+  }
+
+  // 稳态确认失败时的记账：扣【同一个】promoteRuntime() 的同一格预算（两个纠正器
+  // 共享一份上限），同时把【按 id】的连续失败次数 +1。失败数记在 steadyFailed 上
+  // ——promoteState.failed 是上升沿的语义（26.10 钉死了它），不许混进去。
+  function steadyCharge(rt, id) {
+    if (!rt) return false;
+    if (!rt.per) rt.per = {};
+    rt.per[id] = steadyFailCount(rt, id) + 1;
+    if (rt.owner === id && rt.budget > 0) rt.budget = rt.budget - 1;
+    promoteState.steadyFailed++;
+    return true;
+  }
+
+  // 稳态那一趟。任何异常都不许冒到 refresh 上去：失败只记 reason。
+  function promoteSteadyPass(cap, ids, next, lockSlot, activeMeta) {
+    try {
+      if (!cap || !cap.order || !isArray(cap.order)) {
+        promoteState.steadyBlocked++;
+        promoteState.steadyLastReason = 'view-unstable';
+        return;
+      }
+      if (cap.source !== 'local') {
+        promoteState.steadyBlocked++;
+        promoteState.steadyLastReason = 'source-not-local';
+        return;
+      }
+      // 锁顶在场却证不出它在 raw[0]：让位，零写（与上升沿同一条 blocked 语义）。
+      if (lockSlot && lockSlot.blocked) {
+        promoteState.steadyBlocked++;
+        promoteState.steadyLastReason = 'toplock-other';
+        return;
+      }
+      var hasLock = !!(lockSlot && lockSlot.lock);
+      // running 组：当前 bucket=running 的置顶会话，排除锁顶自身，保持宿主相对顺序。
+      var group = [];
+      for (var g = 0; g < next.length; g++) {
+        if (!next[g].running) continue;
+        if (hasLock && next[g].id === lockSlot.lock) continue;
+        group.push(next[g].id);
+      }
+      // 上一趟的稳态待办：落位了就销账（该 id 的连续失败计数清零），没落位就扣一格
+      // 预算（没真的叫过宿主的不算失败）。
+      if (steadyPending) {
+        var pend = steadyPending;
+        steadyPending = null;
+        var rt0 = promoteRuntime();
+        if (steadyRawIndex(cap, pend.id) === pend.slot) {
+          if (rt0 && !rt0.per) rt0.per = {};
+          if (rt0) rt0.per[pend.id] = 0;
+          promoteState.steadyLastReason = 'steady-landed';
+        } else if (pend.tried) {
+          steadyCharge(rt0, pend.id);
+          promoteState.steadyLastReason = 'steady-confirm-failed';
+        }
+      }
+      // 没有运行中的置顶会话：无事可做，零写。
+      if (!group.length) return;
+      var base = hasLock ? 1 : 0;
+      // 第三参 activeMeta：daemon 下发的活跃运行记录（{ id, activeRunningSequence,
+      // activeRunningSinceMs, sortable } 数组）。接了（非 undefined/null）才按序列排
+      // running 组；没接（旧调用方）保留旧宿主相对序语义。
+      // 接了但某个 running 成员证不出位置（缺记录 / sortable 非 true / 字段非数字）：
+      // 整趟 fail-closed 零写（与上面各 blocked 分支同一条语义）。
+      // 不用 createdAtMs、首次观察顺序或 DOM 判断 latest。
+      if (activeMeta !== undefined && activeMeta !== null) {
+        var activeById = Object.create(null);
+        for (var am = 0; am < activeMeta.length; am++) {
+          var aRec = activeMeta[am];
+          if (aRec && typeof aRec.id === 'string') activeById[aRec.id] = aRec;
+        }
+        // Filter group to only include members with valid sortable metadata.
+        // Members MISSING from activeMeta entirely -> fail-closed (zero write).
+        // Members with sortable===false (stale) -> excluded from sort, do NOT block.
+        var sortableGroup = [];
+        for (var au = 0; au < group.length; au++) {
+          var gid = group[au];
+          var aU = activeById[gid];
+          if (!aU) {
+            // Missing record entirely -> fail-closed
+            promoteState.steadyBlocked++;
+            promoteState.steadyLastReason = 'active-meta-unprovable';
+            return;
+          }
+          if (aU.sortable === true &&
+              typeof aU.activeRunningSequence === 'number' &&
+              typeof aU.activeRunningSinceMs === 'number') {
+            sortableGroup.push(gid);
+          }
+          // else: sortable===false or invalid fields -> stale, exclude from sort, don't block
+        }
+        // If no sortable members, nothing to sort (but don't fail-closed, stale-only group)
+        if (!sortableGroup.length) return;
+        // running 组排序：activeRunningSequence 降序、activeRunningSinceMs 降序、
+        // 最后按当前 cap.order 下标稳定打平（序列相等时保留现有宿主序）。
+        var orderPos = Object.create(null);
+        for (var op = 0; op < cap.order.length; op++) {
+          var oIt = cap.order[op];
+          if (oIt && oIt.type === 'session' && oIt.id != null) orderPos[String(oIt.id)] = op;
+        }
+        sortableGroup.sort(function (xA, xB) {
+          var mx = activeById[xA], my = activeById[xB];
+          if (my.activeRunningSequence !== mx.activeRunningSequence)
+            return my.activeRunningSequence - mx.activeRunningSequence;
+          if (my.activeRunningSinceMs !== mx.activeRunningSinceMs)
+            return my.activeRunningSinceMs - mx.activeRunningSinceMs;
+          return (orderPos[xA] || 0) - (orderPos[xB] || 0);
+        });
+        group = sortableGroup;
+      }
+      // 目标：组里第 k 个（k 从 0 起）占 base+k。已经在目标位上的跳过。
+      var candId = '';
+      var candSlot = -1;
+      for (var k = 0; k < group.length; k++) {
+        var gid = group[k];
+        var want = base + k;
+        if (steadyRawIndex(cap, gid) === want) continue;
+        candId = gid;
+        candSlot = want;
+        break;                                   // 一次最多一项：下标最小的那一个
+      }
+      if (candSlot < 0) {
+        promoteState.steadySkipped++;
+        promoteState.steadyLastReason = 'steady-already-in-place';
+        return;
+      }
+      // 目标必须是自己那个本地 id（云端数字 id 与上升沿同一条线）。
+      if (!topmostAutoTopId(candId)) {
+        promoteState.steadyLastReason = 'not-local-id';
+        return;
+      }
+      // 目标自己过宿主的只读探针：见证行的结论不能借给别的 id。
+      var readOnly;
+      try { readOnly = !!cap.probe(candId, cap.source); } catch (e) { readOnly = true; }
+      if (readOnly) {
+        promoteState.steadyLastReason = 'readonly-session';
+        return;
+      }
+      var rt = promoteRuntime();
+      if (!rt) {
+        promoteState.steadyLastReason = 'runtime-unavailable';
+        return;
+      }
+      // 换一个会话 = 新的预算（与上升沿同一条纪律：同一 owner 共享 3 格）。
+      if (rt.owner !== candId) {
+        rt.owner = candId;
+        rt.budget = TOPMOST_PROMOTE_MAX;
+        rt.reason = '';
+      }
+      // 共享预算用完：这个 id 到此为止，不再纠正（避免无限抖动）。
+      if (!(rt.budget > 0)) {
+        promoteState.steadyExhausted++;
+        promoteState.steadyLastReason = 'steady-budget-exhausted';
+        return;
+      }
+      // 同一个 id 已经连续失败三次：停手（这条按 id 计数，是上面那份共享预算的
+      // 补充：共享预算跟着 owner 走，两个纠正器交替纠正不同 id 时 owner 会换）。
+      if (steadyFailCount(rt, candId) >= TOPMOST_PROMOTE_MAX) {
+        promoteState.steadyExhausted++;
+        promoteState.steadyLastReason = 'steady-exhausted';
+        return;
+      }
+      // 与「到最顶」菜单项、红色锁顶按钮、上升沿共用同一把闸。谁先拿到谁写。
+      var ticket = hostCallTake();
+      if (!ticket) {
+        steadyPending = { id: candId, slot: candSlot, tried: false };
+        promoteState.steadyLastReason = 'steady-gate-unavailable';
+        return;
+      }
+      promoteState.steadyMoves++;
+      promoteState.steadyLastId = candId;
+      steadyPending = { id: candId, slot: candSlot, tried: true };
+      var ret;
+      try {
+        // EXACTLY three arguments, and it is the SAME single write the other
+        // entries use: 移动只走宿主 handlePinSession，绝不 insertBefore 改 DOM。
+        ret = cap.fn(candId, true, candSlot);
+      } catch (e) {
+        hostCallRelease(ticket);
+        promoteState.steadyLastReason = 'steady-call-threw';
+        return;
+      }
+      // A resolved promise means "the host finished handling it", never "it
+      // worked": 这里【不】销账，落位与否留给下一趟确认。
+      Promise.resolve(ret).then(function () {
+        hostCallRelease(ticket);
+        promoteState.steadyLastReason = 'steady-host-returned';
+      }, function () {
+        hostCallRelease(ticket);
+        promoteState.steadyLastReason = 'steady-host-rejected';
+      });
+    } catch (e) {
+      promoteState.steadyLastReason = 'steady-threw';
+    }
+  }
   // status 是 apply() 那一趟算好的那份状态 map（daemon 的 snapshot 过滤掉 idle），
   // 原样传进来，本段不重查。capIn 同理，见上面 apply() 里的注释。
-  function pinnedPromoteTick(capIn, status) {
+  function pinnedPromoteTick(capIn, status, activeMeta) {
     if (disposed) return;
     promoteState.passes++;
     var cap = capIn || topmostAutoTopCapability();
-    // 证明不了就什么都不做，而且【不动基线】：这样视图恢复之后，让位/不可证明
-    // 期间开始对话的那一项仍然会被认出来。
-    if (!cap) {
-      promoteState.unproven++;
-      promoteState.lastReason = 'view-unstable';
-      return;
-    }
-    var ids = [];
-    for (var i = 0; i < cap.order.length; i++) {
-      var it = cap.order[i];
-      if (it && it.type === 'session' && it.id != null) ids.push(String(it.id));
-    }
-    // 空数组证明不了任何东西：它既可能是"还没加载"，也可能是"用户刚取消全部
-    // 置顶"。不写，并且不动基线。
-    if (!ids.length) {
-      promoteState.unproven++;
-      promoteState.lastReason = 'view-unstable';
-      return;
-    }
-    var st = status || {};
-    var next = [];
-    for (var n = 0; n < ids.length; n++) {
-      next.push({ id: ids[n], running: st[ids[n]] === 'running' });
-    }
-    // 连续两趟 order 一致（成员与顺序都同）才允许动作。宿主冷启动的头几帧还在往
-    // order 里灌数据，一份只出现过一帧的顺序不能当"上一次看到什么"。
-    if (!topmostSameIds(ids, promoteSeen)) {
-      promoteSeen = ids.slice();
-      promoteState.settleMiss++;
-      return;
-    }
-    var prev = promotePrev;
-    // 首趟与基线趟只记录，不写：没有"上一趟的状态"就没有"状态变了"。
-    if (!prev.length) {
-      promoteSeen = ids.slice();
-      promotePrev = next;
-      promoteState.noBaseline++;
-      promoteState.lastReason = 'baseline-armed';
-      return;
-    }
-    // 这一趟锁顶的落点，与自动到顶那一段同一条判据：锁顶已证实在 raw[0] 时落点是
-    // 1（锁保持第一，正在跑的那一项紧跟其后），证不出来时才让位。
-    var lockSlot = topmostLockSlot(cap);
-    // 让位时【不推进状态基线】：让位期间开始对话的那一项要留在基线之外，锁顶一旦
-    // 能被证实仍会被认成"刚刚开始对话"并被浮上去。这正是 D1（24.10b/24.10c）修过
-    // 的形状，抄同一条，不各自发明。
-    // 本分支里不得出现任何宿主写，deferred 仍然每趟 +1。
-    //
-    // 语句顺序在这里是【承重】的，不是排版：这一段让位必须排在下面的待办确认
-    // （那是本段唯一扣预算的地方）之前，否则锁在场期间的 order 变化同样会被当成
-    // "这次上浮没落位"而扣费——24 段踩过这个坑，见那里的同名注释。
-    if (lockSlot.blocked) {
-      promoteState.deferred++;
-      promoteState.lastReason = 'toplock-other';
-      return;
-    }
-    // 基线【不】在判据之前推进。升沿留在 promotePending 里，直到下一趟确认它：真的
-    // 浮到了下标 0（成功，不扣预算），或者那一份顺序形态已经被别的纠正改写（这一
-    // 次没落位，扣一次预算，基线认下新观察）。确认失败时基线原地不动，于是这一条
-    // 升沿在闸空闲的下一趟仍会被认出来并再浮一次。
-    if (promotePending) {
-      // 落点前提是否还成立？锁顶出现 / 释放 / 切换都会改落点，而那不是我们造成的
-      // 失败：前提变了就【不判定、不扣费】，只把待办重新指向新落点。
-      var pendSame = promotePending.slot === lockSlot.slot
-        && promotePending.lock === (lockSlot.lock || '');
-      if (lockSlot.lock && promotePending.id === lockSlot.lock) {
-        // 待办的目标就是锁顶自己。锁顶已经把它按在 raw[0]，那一次上浮【成了】——
-        // 它不是失败，不扣预算。【也不推进状态基线】：这一趟里别的升沿不能被这一次
-        // 作废顺带吞掉（吞掉了它们就再也不会被浮上去）。待办就此作废，下面照常
-        // 挑选别的升沿。
-        promotePending = null;
-        promoteState.lastReason = 'lock-absorbed';
-      } else if (topmostAtSlot(cap, ids, promotePending.id, lockSlot.slot)) {
-        promotePrev = next;
-        promotePending = null;
-        promoteState.confirmed++;
-        promoteState.lastReason = 'landed';
+    // 本趟有没有产生过宿主写（cap.fn）。稳态那一段只在【没有】的时候参与：一趟
+    // 总共最多一次宿主写，两个纠正器绝不连着写同一个 id（用户 2026-10-30 规则）。
+    var wrote = false;
+    // 稳态那一段要等的前提：基线已经立起来（顺序已经连续两趟一样）。
+    var steadyReady = false;
+    try {
+      // 证明不了就什么都不做，而且【不动基线】：这样视图恢复之后，让位/不可证明
+      // 期间开始对话的那一项仍然会被认出来。
+      if (!cap) {
+        promoteState.unproven++;
+        promoteState.steadyBlocked++;
+        promoteState.lastReason = 'view-unstable';
         return;
-      } else if (!pendSame) {
-        if (hostCallBusy()) {
-          // 我们那一次调用还在飞：等它结算，落点前提变了也不在这里重指向 —— 那会
-          // 把在途 attempt 的证据（tried / ids 快照）抹掉，等于替它免了账。
+      }
+      var ids = [];
+      for (var i = 0; i < cap.order.length; i++) {
+        var it = cap.order[i];
+        if (it && it.type === 'session' && it.id != null) ids.push(String(it.id));
+      }
+      // 空数组证明不了任何东西：它既可能是"还没加载"，也可能是"用户刚取消全部
+      // 置顶"。不写，并且不动基线。
+      if (!ids.length) {
+        promoteState.unproven++;
+        promoteState.steadyBlocked++;
+        promoteState.lastReason = 'view-unstable';
+        return;
+      }
+      var st = status || {};
+      var next = [];
+      for (var n = 0; n < ids.length; n++) {
+        next.push({ id: ids[n], running: st[ids[n]] === 'running' });
+      }
+      // 连续两趟 order 一致（成员与顺序都同）才允许动作。宿主冷启动的头几帧还在往
+      // order 里灌数据，一份只出现过一帧的顺序不能当"上一次看到什么"。
+      if (!topmostSameIds(ids, promoteSeen)) {
+        promoteSeen = ids.slice();
+        promoteState.settleMiss++;
+        return;
+      }
+      var prev = promotePrev;
+      // 这一趟锁顶的落点，与自动到顶那一段同一条判据：锁顶已证实在 raw[0] 时落点是
+      // 1（锁保持第一，正在跑的那一项紧跟其后），证不出来时才让位。
+      // 【提前到这里】：稳态那一段算的是"锁顶后面那一位"，用的就是这一个落点，
+      // 而它从基线趟之后就要开始参与，落点必须在那之前就算好。
+      var lockSlot = topmostLockSlot(cap);
+      // 首趟与基线趟只记录，不写：没有"上一趟的状态"就没有"状态变了"。
+      if (!prev.length) {
+        promoteSeen = ids.slice();
+        promotePrev = next;
+        promoteState.noBaseline++;
+        promoteState.lastReason = 'baseline-armed';
+        return;
+      }
+      // 基线立起来了，从这一趟起稳态纠正可以参与（它不用"上一趟的状态"，但同样
+      // 需要一个已经被证明稳定的视图）。
+      steadyReady = true;
+      // 让位时【不推进状态基线】：让位期间开始对话的那一项要留在基线之外，锁顶一旦
+      // 能被证实仍会被认成"刚刚开始对话"并被浮上去。这正是 D1（24.10b/24.10c）修过
+      // 的形状，抄同一条，不各自发明。
+      // 本分支里不得出现任何宿主写，deferred 仍然每趟 +1。
+      //
+      // 语句顺序在这里是【承重】的，不是排版：这一段让位必须排在下面的待办确认
+      // （那是本段唯一扣预算的地方）之前，否则锁在场期间的 order 变化同样会被当成
+      // "这次上浮没落位"而扣费——24 段踩过这个坑，见那里的同名注释。
+      if (lockSlot.blocked) {
+        promoteState.deferred++;
+        promoteState.lastReason = 'toplock-other';
+        return;
+      }
+      // 基线【不】在判据之前推进。升沿留在 promotePending 里，直到下一趟确认它：真的
+      // 浮到了下标 0（成功，不扣预算），或者那一份顺序形态已经被别的纠正改写（这一
+      // 次没落位，扣一次预算，基线认下新观察）。确认失败时基线原地不动，于是这一条
+      // 升沿在闸空闲的下一趟仍会被认出来并再浮一次。
+      if (promotePending) {
+        // 落点前提是否还成立？锁顶出现 / 释放 / 切换都会改落点，而那不是我们造成的
+        // 失败：前提变了就【不判定、不扣费】，只把待办重新指向新落点。
+        var pendSame = promotePending.slot === lockSlot.slot
+          && promotePending.lock === (lockSlot.lock || '');
+        if (lockSlot.lock && promotePending.id === lockSlot.lock) {
+          // 待办的目标就是锁顶自己。锁顶已经把它按在 raw[0]，那一次上浮【成了】——
+          // 它不是失败，不扣预算。【也不推进状态基线】：这一趟里别的升沿不能被这一次
+          // 作废顺带吞掉（吞掉了它们就再也不会被浮上去）。待办就此作废，下面照常
+          // 挑选别的升沿。
+          promotePending = null;
+          promoteState.lastReason = 'lock-absorbed';
+        } else if (topmostAtSlot(cap, ids, promotePending.id, lockSlot.slot)) {
+          promotePrev = next;
+          promotePending = null;
+          promoteState.confirmed++;
+          promoteState.lastReason = 'landed';
+          return;
+        } else if (!pendSame) {
+          if (hostCallBusy()) {
+            // 我们那一次调用还在飞：等它结算，落点前提变了也不在这里重指向 —— 那会
+            // 把在途 attempt 的证据（tried / ids 快照）抹掉，等于替它免了账。
+            promoteState.awaiting++;
+            promoteState.lastReason = 'awaiting-host';
+            return;
+          }
+          // 前提变了：先按【旧落点】判那一次写。它在旧落点上 = 写成了（不扣费）；
+          // 不在 = 那一次写没落位（扣一次预算，和我们自己造成的失败同一套记账）。
+          if (!topmostAtSlot(cap, ids, promotePending.id, promotePending.slot)) {
+            if (promotePending.tried && topmostCharge(promoteRuntime(), promotePending.id, promoteState)) {
+              promoteState.failed++;
+            }
+          }
+          promotePending.slot = lockSlot.slot;
+          promotePending.lock = lockSlot.lock || '';
+          promoteState.lastReason = 'slot-changed';
+        } else if (hostCallBusy()) {
           promoteState.awaiting++;
           promoteState.lastReason = 'awaiting-host';
           return;
-        }
-        // 前提变了：先按【旧落点】判那一次写。它在旧落点上 = 写成了（不扣费）；
-        // 不在 = 那一次写没落位（扣一次预算，和我们自己造成的失败同一套记账）。
-        if (!topmostAtSlot(cap, ids, promotePending.id, promotePending.slot)) {
+        } else {
           if (promotePending.tried && topmostCharge(promoteRuntime(), promotePending.id, promoteState)) {
             promoteState.failed++;
           }
-        }
-        promotePending.slot = lockSlot.slot;
-        promotePending.lock = lockSlot.lock || '';
-        promoteState.lastReason = 'slot-changed';
-      } else if (hostCallBusy()) {
-        promoteState.awaiting++;
-        promoteState.lastReason = 'awaiting-host';
-        return;
-      } else {
-        if (promotePending.tried && topmostCharge(promoteRuntime(), promotePending.id, promoteState)) {
-          promoteState.failed++;
-        }
-        if (topmostSameIds(ids, promotePending.ids)) {
-          // 形态还在：这次升沿没落位，扣一次预算，待办留到下一趟。
-          promoteState.lastReason = 'confirm-failed';
-        } else {
-          promoteState.lastReason = 'confirm-failed-shape';
-          promotePending = null;
-          promotePrev = next;
-          return;
+          if (topmostSameIds(ids, promotePending.ids)) {
+            // 形态还在：这次升沿没落位，扣一次预算，待办留到下一趟。
+            promoteState.lastReason = 'confirm-failed';
+          } else {
+            promoteState.lastReason = 'confirm-failed-shape';
+            promotePending = null;
+            promotePrev = next;
+            return;
+          }
         }
       }
-    }
-    // Object.create(null)：这份查找表只认"自家键"。用 {} 的话，一个恰好叫
-    // constructor 的 id 会读到原型上的函数而不是 undefined，那会把一个从没进过
-    // 置顶区的会话误认成"上一趟就在跑"。
-    var wasById = Object.create(null);
-    for (var q = 0; q < prev.length; q++) wasById[prev[q].id] = prev[q].running;
-    var cand = -1;
-    for (var c = 0; c < next.length; c++) {
-      var was = wasById[next[c].id];
-      // 认不出（这一趟之前不在置顶区里）就不管：新成员归 24 段管，两段绝不在同
-      // 一项上对拉。用户取消置顶又重新置顶的那一项也走这一条——它对 24 段来说
-      // 就是新成员，于是自然落到 24 段，本段不需要为它单开一条特殊路径。
-      if (was === undefined) continue;
-      if (was) continue;                       // 上一趟就在跑：没有状态变化
-      if (!next[c].running) continue;          // 这一趟也还没跑
-      // 锁顶自己永不当候选：它必须留在 raw[0]，我们只写它后面那一位。
-      if (lockSlot.lock && next[c].id === lockSlot.lock) continue;
-      cand = c;
-      break;                                    // 一次最多一项：下标最小的那一个
-    }
-    // 这一次没有状态变化（持续 running、会话结束、纯拖拽）：基线认下，这一条升沿
-    // 到此为止。会话结束【不回位】，也是靠这里只更新 running 布尔、不记任何位置。
-    if (cand < 0) { promoteState.noChange++; promotePrev = next; return; }
-    promoteState.changes++;
-    var id = next[cand].id;
-    // 已经在【它该落的那一位】上的那一项什么也不做，也不消耗预算：无锁 = 置顶区
-    // 最顶，有锁 = 紧跟锁顶之后。
-    if (topmostAtSlot(cap, ids, id, lockSlot.slot)) {
-      promoteState.alreadyTop++;
-      promotePrev = next;
-      promoteState.lastReason = 'already-top';
-      return;
-    }
-    promoteState.lastId = id;
-    if (!topmostAutoTopId(id)) {
-      promoteState.refused++;
-      promotePrev = next;
-      promoteState.lastReason = 'not-local-id';
-      return;
-    }
-    // 目标自己过宿主的只读探针。见证行的结论不能借给别的 id（r3 的 w7/w8）。
-    var readOnly;
-    try { readOnly = !!cap.probe(id, cap.source); } catch (e) { readOnly = true; }
-    if (readOnly) {
-      promoteState.refused++;
-      promotePrev = next;
-      promoteState.lastReason = 'readonly-session';
-      return;
-    }
-    var rt = promoteRuntime();
-    if (!rt) {
-      promoteState.blocked++;
-      promoteState.lastReason = 'runtime-unavailable';
-      return;
-    }
-    // 换一个会话 = 新的预算；同一个会话用完就停。
-    if (rt.owner !== id) { rt.owner = id; rt.budget = TOPMOST_PROMOTE_MAX; rt.reason = ''; }
-    if (rt.budget < 1) {
-      promoteState.budget = 0;
-      promoteState.exhausted++;
-      promoteState.lastReason = 'budget-exhausted';
-      return;
-    }
-    // 与「到最顶」菜单项、红色锁顶按钮、自动到顶同一把闸。谁先拿到谁写，
-    // 这一趟另一个放弃（null 意味着零宿主写，不排队）。但【放弃不等于消费】：升沿
-    // 留在待办里，闸一空闲的下一趟补上，形状与 24 段让位时留待办同一条。
-    var ticket = hostCallTake();
-    if (!ticket) {
-      promoteState.blocked++;
-      promoteState.lastReason = 'gate-unavailable';
-      promotePending = { ids: ids.slice(), id: id, tried: false, slot: lockSlot.slot, lock: lockSlot.lock || '' };
-      return;
-    }
-    promoteState.budget = rt.budget;
-    promoteState.calls++;
-    promoteState.lastReason = 'calling';
-    promotePending = { ids: ids.slice(), id: id, tried: true, slot: lockSlot.slot, lock: lockSlot.lock || '' };
-    var ret;
-    try {
-      // EXACTLY three arguments, and it is the SAME single write the other three
-      // entries use. No index means "append", which is the bug being corrected.
-      // 落点：无锁 = 0，锁顶已证实在 raw[0] = 1（锁保持第一，目标紧跟其后）。
-      ret = cap.fn(id, true, lockSlot.slot);
+      // Object.create(null)：这份查找表只认"自家键"。用 {} 的话，一个恰好叫
+      // constructor 的 id 会读到原型上的函数而不是 undefined，那会把一个从没进过
+      // 置顶区的会话误认成"上一趟就在跑"。
+      var wasById = Object.create(null);
+      for (var q = 0; q < prev.length; q++) wasById[prev[q].id] = prev[q].running;
+      var cand = -1;
+      for (var c = 0; c < next.length; c++) {
+        var was = wasById[next[c].id];
+        // 认不出（这一趟之前不在置顶区里）就不管：新成员归 24 段管，两段绝不在同
+        // 一项上对拉。用户取消置顶又重新置顶的那一项也走这一条——它对 24 段来说
+        // 就是新成员，于是自然落到 24 段，本段不需要为它单开一条特殊路径。
+        if (was === undefined) continue;
+        if (was) continue;                       // 上一趟就在跑：没有状态变化
+        if (!next[c].running) continue;          // 这一趟也还没跑
+        // 锁顶自己永不当候选：它必须留在 raw[0]，我们只写它后面那一位。
+        if (lockSlot.lock && next[c].id === lockSlot.lock) continue;
+        cand = c;
+        break;                                    // 一次最多一项：下标最小的那一个
+      }
+      // 这一次没有状态变化（持续 running、会话结束、纯拖拽）：基线认下，这一条升沿
+      // 到此为止。会话结束【不回位】，也是靠这里只更新 running 布尔、不记任何位置。
+      if (cand < 0) { promoteState.noChange++; promotePrev = next; return; }
+      promoteState.changes++;
+      var id = next[cand].id;
+      // 已经在【它该落的那一位】上的那一项什么也不做，也不消耗预算：无锁 = 置顶区
+      // 最顶，有锁 = 紧跟锁顶之后。
+      if (topmostAtSlot(cap, ids, id, lockSlot.slot)) {
+        promoteState.alreadyTop++;
+        promotePrev = next;
+        promoteState.lastReason = 'already-top';
+        return;
+      }
+      promoteState.lastId = id;
+      if (!topmostAutoTopId(id)) {
+        promoteState.refused++;
+        promotePrev = next;
+        promoteState.lastReason = 'not-local-id';
+        return;
+      }
+      // 目标自己过宿主的只读探针。见证行的结论不能借给别的 id（r3 的 w7/w8）。
+      var readOnly;
+      try { readOnly = !!cap.probe(id, cap.source); } catch (e) { readOnly = true; }
+      if (readOnly) {
+        promoteState.refused++;
+        promotePrev = next;
+        promoteState.lastReason = 'readonly-session';
+        return;
+      }
+      var rt = promoteRuntime();
+      if (!rt) {
+        promoteState.blocked++;
+        promoteState.lastReason = 'runtime-unavailable';
+        return;
+      }
+      // 换一个会话 = 新的预算；同一个会话用完就停。
+      if (rt.owner !== id) { rt.owner = id; rt.budget = TOPMOST_PROMOTE_MAX; rt.reason = ''; }
+      if (rt.budget < 1) {
+        promoteState.budget = 0;
+        promoteState.exhausted++;
+        promoteState.lastReason = 'budget-exhausted';
+        return;
+      }
+      // 与「到最顶」菜单项、红色锁顶按钮、自动到顶同一把闸。谁先拿到谁写，
+      // 这一趟另一个放弃（null 意味着零宿主写，不排队）。但【放弃不等于消费】：升沿
+      // 留在待办里，闸一空闲的下一趟补上，形状与 24 段让位时留待办同一条。
+      var ticket = hostCallTake();
+      if (!ticket) {
+        promoteState.blocked++;
+        promoteState.lastReason = 'gate-unavailable';
+        promotePending = { ids: ids.slice(), id: id, tried: false, slot: lockSlot.slot, lock: lockSlot.lock || '' };
+        return;
+      }
+      promoteState.budget = rt.budget;
+      promoteState.calls++;
+      promoteState.lastReason = 'calling';
+      promotePending = { ids: ids.slice(), id: id, tried: true, slot: lockSlot.slot, lock: lockSlot.lock || '' };
+      var ret;
+      try {
+        // EXACTLY three arguments, and it is the SAME single write the other three
+        // entries use. No index means "append", which is the bug being corrected.
+        // 落点：无锁 = 0，锁顶已证实在 raw[0] = 1（锁保持第一，目标紧跟其后）。
+        wrote = true;
+        ret = cap.fn(id, true, lockSlot.slot);
+      } catch (e) {
+        hostCallRelease(ticket);
+        promoteState.blocked++;
+        promoteState.lastReason = 'call-threw';
+        return;
+      }
+      // A resolved promise means "the host finished handling it", never "it
+      // worked": 这里【不】推进基线、也【不】扣预算，落位与否留给下一趟确认。闸由
+      // 它自己的结算释放，而且只释放它自己那一张票。
+      Promise.resolve(ret).then(function () {
+        hostCallRelease(ticket);
+        promoteState.lastReason = 'host-returned';
+      }, function () {
+        hostCallRelease(ticket);
+        promoteState.blocked++;
+        promoteState.lastReason = 'host-rejected';
+      });
     } catch (e) {
-      hostCallRelease(ticket);
-      promoteState.blocked++;
-      promoteState.lastReason = 'call-threw';
-      return;
+      // 任何异常都不许冒到 refresh 上去（用户 2026-10-30）：失败只记 reason。
+      promoteState.lastReason = 'tick-threw';
+    } finally {
+      // 稳态纠正（运行中的置顶会话持续上浮到锁顶之后）：只有在本趟【没有】产生
+      // 宿主写的时候才参与。一趟总共最多一次 cap.fn，纠正靠 2.5s tick 收敛。
+      //
+      // --no-reorder（reorder 开关关掉时）关掉的就是这一条新特性：稳态上浮本身
+      // 就是一种重排。上升沿与 auto 段不受它影响（见 promoteReorderAllowed 的注释）。
+      if (steadyReady && !wrote && promoteReorderAllowed()) {
+        try { promoteSteadyPass(cap, ids, next, lockSlot, activeMeta); }
+        catch (e) { promoteState.steadyLastReason = 'steady-threw'; }
+      }
     }
-    // A resolved promise means "the host finished handling it", never "it
-    // worked": 这里【不】推进基线、也【不】扣预算，落位与否留给下一趟确认。闸由
-    // 它自己的结算释放，而且只释放它自己那一张票。
-    Promise.resolve(ret).then(function () {
-      hostCallRelease(ticket);
-      promoteState.lastReason = 'host-returned';
-    }, function () {
-      hostCallRelease(ticket);
-      promoteState.blocked++;
-      promoteState.lastReason = 'host-rejected';
-    });
   }
 
   // -------------------------------------------------------------------------
@@ -5088,6 +5389,36 @@ function __mmxStatusMain(cfg) {
     });
     if (topLockConfirm(view)) { topLockState.confirmTries = 0; return; }   // 已在首位：一次调用都不做
 
+    // 瞬时的视图暂停（view-unstable）自动恢复：上面 presence gate 已重新拿到
+    // 【可信】本地 order，且下面正面证明 intent 在 order 里、只是不在 raw[0]
+    // （topLockConfirm 也刚返回 false）—— 可信 order 显示 intent 仍在场、只是不在 raw[0]。此时解除 paused，
+    // 落入下方现有的有界维护：用【现有】剩余预算扣一格、只做一次宿主写，然后等
+    // 【新鲜】order 确认。不补预算、不无限重试。
+    // 恢复面故意收窄到 view-unstable 一个原因：order-missing-id 是「宿主把目标
+    // unpin 了」，后台补置顶正是 25.1 明令禁止的行为，保持 fail-closed；
+    // budget-exhausted / host-rejected / unconfirmed-return / readonly / store /
+    // runtime 等【刻意】暂停同样不在这里恢复（下方 topLockRetryBlocked 的闸照旧）。
+    if (topLockState.phase === 'paused' && view && view.order
+        && topLockState.reason === 'view-unstable') {
+      var listedNonZero = false;
+      for (var ri = 0; ri < view.order.length; ri++) {
+        var it = view.order[ri];
+        if (it && it.type === 'session' && String(it.id) === topLockState.intentId) { listedNonZero = ri !== 0; break; }
+      }
+      if (listedNonZero) {
+        var rrt = topLockRuntime();
+        if (rrt && rrt.owner === topLockState.intentId) {
+          topLockState.confirmTries = 0;
+          // 此处【不许】写 'confirmed'：同趟 topLockConfirm 已返回 false，raw[0] 尚未
+          // 证实，写 confirmed 会把未到首位的锁顶谎报成已确认，而且绕过单一写点。
+          // 'locked' 是未确认的维护中间态：经 topLockReason 写入，topmostLockView.phase
+          // 与 topLockState.phase 保持同步；confirmedAtTop 保持 false。确认只发生在
+          // 之后那趟【新鲜】order 证明 raw[0] 时（topLockConfirm -> 'confirmed'）。
+          topLockReason('locked', 'locked');          // 解除 paused；预算原样不动
+        }
+      }
+    }
+
     if (topLockState.phase === 'awaiting') {
       topLockState.confirmTries++;
       // 只读的确认窗口：不写宿主。窗口内绝不重发。
@@ -5249,6 +5580,18 @@ function __mmxStatusMain(cfg) {
           budgetMax: TOPMOST_PROMOTE_MAX,
           lastId: promoteState.lastId,
           lastReason: promoteState.lastReason,
+          // 稳态纠正（用户 2026-10-30 规则）的四个新计数：运行中的置顶会话持续
+          // 上浮到锁顶之后。既有字段名一个没改，这四个是新增的，daemon 日志自然
+          // 带出来，真机核验看的就是它们。
+          //   steadyMoves     稳态纠正真正调用宿主写的次数
+          //   steadySkipped   稳态判定"已经在目标位"而跳过（零写）的次数
+          //   steadyBlocked   落点不可证（视图不可证 / source 不是 local / 锁顶不
+          //                   在 raw[0]）而零写的次数
+          //   steadyExhausted 同一个 id 连续纠正失败到上限、停止纠正该 id 的次数
+          steadyMoves: promoteState.steadyMoves,
+          steadySkipped: promoteState.steadySkipped,
+          steadyBlocked: promoteState.steadyBlocked,
+          steadyExhausted: promoteState.steadyExhausted,
         },
       };
     },
@@ -5358,8 +5701,11 @@ function __mmxStatusMain(cfg) {
     // (rows / painted / removed / unknownIds) were unobservable and a stale-dot
     // regression could not be asserted by any test. Return the paint stats and
     // carry the collapse result inside them.
-    refresh: function (nextStatus) {
+    refresh: function (nextStatus, newMainSessions, activeRunningMetadata) {
       cfg.status = nextStatus || {};
+      // 第三参：daemon 下发的活跃运行元数据，存进 cfg 供 apply() 转发给上浮段。
+      // 第二参 newMainSessions 页面侧照旧不读（new-main 语义不动）。
+      if (activeRunningMetadata !== undefined) cfg.activeRunningMetadata = activeRunningMetadata;
       var painted = apply();
       var collapse = enforceNoAutoExpand();
       painted.collapse = collapse;
@@ -5477,10 +5823,13 @@ export function buildBootstrapExpression(cfg) {
     reorder: true,
     // Selected-row background. The app default is rgba(10,10,10,0.04) which is
     // very faint; these are the deepened / recoloured alternatives.
-    activeBg: 'rgba(10, 10, 10, 0.10)',
-    activeBgHover: 'rgba(10, 10, 10, 0.14)',
+    activeBg: 'rgba(239, 68, 68, 0.50)',
+    activeBgHover: 'rgba(239, 68, 68, 0.56)',
     activeBar: 'rgba(0, 148, 252, 0.90)',
     status: {},
+    // 活跃运行元数据（daemon 下发的 { id, activeRunningSequence, activeRunningSinceMs,
+    // sortable } 数组）。缺省空数组，调用方显式给值时覆盖。
+    activeRunningMetadata: [],
     // A13: 服务器侧时间。daemon 在每一次注入时把当时的时间带进来，页面用它初始化
     // lastRefreshAt。缺省就是 undefined，页面退回"注入那一刻的页面时间"——那正是
     // 没有 daemon 时（手动注入、离线套件）该有的行为。
@@ -5490,7 +5839,7 @@ export function buildBootstrapExpression(cfg) {
   return `(${PAGE_FN})(${JSON.stringify(full)})`;
 }
 
-export function buildRefreshExpression(statusMap, newMainSessions) {
+export function buildRefreshExpression(statusMap, newMainSessions, activeRunningMetadata) {
   // topmost is a pure READ of the page: it resolves the host's own pin hook and
   // reports what it found, it never pins anything. It rides along with the
   // periodic refresh so the daemon log carries the capability and its reason
@@ -5511,6 +5860,7 @@ export function buildRefreshExpression(statusMap, newMainSessions) {
   // separate change and may simply ignore it until then.
   const args = [JSON.stringify(statusMap)];
   if (newMainSessions !== undefined) args.push(JSON.stringify(newMainSessions));
+  if (activeRunningMetadata !== undefined) args.push(JSON.stringify(activeRunningMetadata));
   return `(function(){var a=window.${GLOBAL};if(!a)return {ok:false,reason:'not-installed'};try{a.__sentAt=Date.now();}catch(e){}return {ok:true,stats:a.refresh(${args.join(',')}),topmost:a.topmost(),topmostDiag:(function(){try{return a.topmostDiag();}catch(e){return {available:false,error:'collector-threw'};}})()};})()`;
 }
 

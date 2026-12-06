@@ -77,6 +77,7 @@ function stubDb({ rows = [], waiting = new Map(), failAll = false, failWaiting =
   };
   db._stmtChildRunning = { all: () => [] };
   db._stmtBgRunning = { all: () => [] };
+  db._stmtActiveRunning = { all: () => [] };
   db.collectWaiting = () => {
     if (failWaiting) throw new Error('sqlite: waiting query failed');
     return waiting;
@@ -290,6 +291,19 @@ console.log('\n=== 10. 真实 SQL：node:sqlite(\':memory:\')，不碰真实库 
       CREATE TABLE local_runtime_session_agent_state (
         session_id       TEXT,
         terminal_outcome TEXT
+      );
+      -- Minimal schema for active-running metadata query (StatusDb constructor)
+      CREATE TABLE local_runtime_query_view_states (
+        session_id              TEXT,
+        current_turn_id         TEXT,
+        processing_started_at_ms INTEGER,
+        processing_finished_at_ms INTEGER
+      );
+      CREATE TABLE local_runtime_turn_ingress (
+        session_id       TEXT,
+        turn_id          TEXT,
+        accepted_sequence INTEGER,
+        accepted_at_ms   INTEGER
       );
     `);
     const ins = mem.prepare(`

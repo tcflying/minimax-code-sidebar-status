@@ -4306,14 +4306,14 @@ console.log('\n=== 26. 活动会话上浮：置顶项开始对话就补一次三
   const applyEnd = pageSrc.indexOf('\n  }\n', applyCut);
   const applyBody = pageSrc.slice(applyCut, applyEnd < 0 ? applyCut : applyEnd);
   check('26.13 它串在 apply() 的同一趟里（不新增 observer / interval / rAF）',
-    applyBody.indexOf('pinnedPromoteTick(sharedTopmostCap, map);') >= 0, 'wired');
+    applyBody.indexOf('pinnedPromoteTick(sharedTopmostCap, map, cfg.activeRunningMetadata);') >= 0, 'wired');
   check('26.13 一趟只解析一次能力，两段共用同一份已证明的 order',
     (applyBody.match(/topmostAutoTopCapability\(\)/g) || []).length === 1
     && /topmostAutoTopTick\(sharedTopmostCap\)/.test(applyBody)
-    && /pinnedPromoteTick\(sharedTopmostCap, map\)/.test(applyBody), 'shared-cap');
+    && /pinnedPromoteTick\(sharedTopmostCap, map, cfg\.activeRunningMetadata\)/.test(applyBody), 'shared-cap');
   check('26.13 让位链的顺序就是语句顺序：锁顶维持 -> 自动到顶 -> 活动上浮',
     applyBody.indexOf('topLockTick();') < applyBody.indexOf('topmostAutoTopTick(sharedTopmostCap)')
-    && applyBody.indexOf('topmostAutoTopTick(sharedTopmostCap)') < applyBody.indexOf('pinnedPromoteTick(sharedTopmostCap, map)'),
+    && applyBody.indexOf('topmostAutoTopTick(sharedTopmostCap)') < applyBody.indexOf('pinnedPromoteTick(sharedTopmostCap, map, cfg.activeRunningMetadata)'),
     'chain');
   // 让位必须排在【扣费】之前，两段都是。这一条测的是语句顺序本身：24.10f 测的是
   // 行为，两条各管一半——顺序一旦被谁"顺手整理"回去，24.10f 会红，而这条会先红，
@@ -4322,7 +4322,7 @@ console.log('\n=== 26. 活动会话上浮：置顶项开始对话就补一次三
     const autoAt = pageSrc.indexOf('  function topmostAutoTopTick(capIn) {');
     const autoEnd = pageSrc.indexOf('\n  }\n', autoAt);
     const autoBody = pageSrc.slice(autoAt, autoEnd < 0 ? autoAt : autoEnd);
-    const proAt = pageSrc.indexOf('  function pinnedPromoteTick(capIn, status) {');
+    const proAt = pageSrc.indexOf('  function pinnedPromoteTick(capIn, status, activeMeta) {');
     const proEnd = pageSrc.indexOf('\n  }\n', proAt);
     const proBody = pageSrc.slice(proAt, proEnd < 0 ? proAt : proEnd);
     check('26.13a autoTop：锁顶让位判断排在第一次扣预算（topmostCharge）之前',

@@ -1208,9 +1208,20 @@ console.log('\n=== 15. W18 collector 逐层新建，不回流、不读槽、不�
     selectors.indexOf('[data-session-id]') >= 0, selectors.join(','));
   check('W18.5 schema 仍是 topmost-diag/1，phase 仍是 unknown',
     c3.schema === 'topmost-diag/1' && c3.phase === 'unknown', JSON.stringify([c3.schema, c3.phase]));
-  check('W18.6 refresh 的出厂顺序与连接关系未动（先 apply 再 enforceNoAutoExpand）',
-    /refresh: function \(nextStatus\) \{\s*cfg\.status = nextStatus \|\| \{\};\s*var painted = apply\(\);\s*var collapse = enforceNoAutoExpand\(\);/.test(pageSrc),
-    'apply-then-enforce');
+  // 按语句位置比，而不是逐字相邻：refresh 现在合法多了一句第三参接线
+  // （activeRunningMetadata 存进 cfg），那句不属于本条要证的顺序。
+  const refreshAt = pageSrc.indexOf('    refresh: function (');
+  const refreshEnd = refreshAt < 0 ? -1 : pageSrc.indexOf('\n    },', refreshAt);
+  // fail-closed：边界缺一就整条红。绝不拿整份 pageSrc 兜底 -- 那样别处一句同名
+  // 语句就能让它假绿，等于这条断言什么也没证。
+  const refreshBody = refreshAt >= 0 && refreshEnd > refreshAt
+    ? pageSrc.slice(refreshAt, refreshEnd) : '';
+  const statusAt = refreshBody.indexOf('cfg.status = nextStatus || {};');
+  const applyAt = refreshBody.indexOf('var painted = apply();');
+  const enforceAt = refreshBody.indexOf('var collapse = enforceNoAutoExpand();');
+  check('W18.6 refresh 的出厂顺序与连接关系未动（status 赋值、apply、enforceNoAutoExpand 都在 refresh 边界内，且先 apply 再 enforce）',
+    refreshAt >= 0 && refreshEnd > refreshAt && statusAt >= 0 && applyAt >= 0 && enforceAt > applyAt,
+    `refresh=[${refreshAt},${refreshEnd}) status=${statusAt} apply=${applyAt} enforce=${enforceAt}`);
   check('W18.7 popupForMenu 里的诊断取槽是调用一行，不是一句裸写',
     /var __tr = topmostDiagPopupOpen\(pops\.length\);/.test(pageSrc)
     && !/topmostDiag\.popup\s*=[^=]/.test(sliceBlock('  function popupForMenu(menuFiber) {',

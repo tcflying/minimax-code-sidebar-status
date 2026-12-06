@@ -896,12 +896,18 @@ console.log('\n=== Q. 同一趟里两段共用一份能力（auto 先拿闸）==
   const status = { mvs_b: 'running' };
   const snap = applyPassSync(a, status);    // sampled BEFORE any flush
   await flush();                            // now the host promise is allowed to settle
+  // The order as it stands right after the deciding pass settled. auto 段这一趟
+  // 把新成员 c 放到了 raw[0]；这一拍里稳态上浮拿不到闸（auto 持着），所以还没动。
+  const orderAfterDecide = rawIds(a.host);
   const gateBusyAfterSettle = a.p.api.gateBusy();
   await applyPasses(a, status, 4);          // ticket long since released
-  v('Q.1 新成员 c 仍被补到 raw[0]',
-    rawIds(a.host) === 'session:mvs_c,session:mvs_a,session:mvs_b'
+  // 2026-10-30 新规则（运行中的置顶会话持续上浮到最顶）之后，本节【不再】断言最终
+  // 顺序：稳态上浮会把"在跑的 b"拉到 raw[0]，最终顺序变成 [b,c,a]。这一条只保留
+  // 它原本对 auto 段的能力覆盖——新成员 c 在决定趟被补到了 raw[0]。
+  v('Q.1 新成员 c 在决定趟被 auto 段补到 raw[0]',
+    orderAfterDecide === 'session:mvs_c,session:mvs_a,session:mvs_b'
     && callsAfterFirstObserve === 0 && gateBusyAfterFirst === false,
-    `${seqOf(a)} 第一观察趟 calls=${callsAfterFirstObserve} gateBusy=${gateBusyAfterFirst}；hostCalls=${JSON.stringify(a.host.calls)}`);
+    `${seqOf(a)} 决定趟之后 order=${orderAfterDecide} 第一观察趟 calls=${callsAfterFirstObserve} gateBusy=${gateBusyAfterFirst}；hostCalls=${JSON.stringify(a.host.calls)}`);
   v('Q.2 决定趟：auto 持闸、promote 零宿主写，结算后闸已释放',
     snap.autoCallsAfterAuto === 1 && snap.gateBusyAfterAuto === true
     && snap.callsToB === 0 && snap.promoteBlocked === 1

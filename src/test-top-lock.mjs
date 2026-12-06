@@ -470,8 +470,8 @@ function buildExpr(cfg) {
   const full = { mark: 'data-mmx-dot', styleId: 'mmx-status-style', global: '__mmxStatus',
     summaryId: 'mmx-running-summary', offsetX: 4, intervalMs: 3000, scope: '', showDone: false,
     collapseOnStart: true, reorder: true,
-    activeBg: 'rgba(10, 10, 10, 0.10)', activeBgHover: 'rgba(10, 10, 10, 0.14)',
-    activeBar: 'rgba(0, 148, 252, 0.90)', status: {}, sentAt: 0, ...cfg };
+    activeBg: 'rgba(239, 68, 68, 0.50)', activeBgHover: 'rgba(239, 68, 68, 0.56)',
+    activeBar: 'rgba(0, 148, 252, 0.90)', status: {}, activeRunningMetadata: [], sentAt: 0, ...cfg };
   return '(' + PAGE_FN_SRC + ')(' + JSON.stringify(full) + ')';
 }
 
@@ -1955,6 +1955,44 @@ console.log('\n=== 19. 目标消失与视图切换：可证明才清锁，其余
   page4.api.topLockTick();
   check('19.7 拿不到可信 order 时保留目标而不是猜删除',
     page4.api.state.intentId === 'mvs_gone', 'intent=' + page4.api.state.intentId);
+}
+
+// 19.8: phase recovery — a transient view-unstable pause must RECOVER: when the
+// trusted view comes back and the target is still listed at a non-zero position
+// (the host stole the top), the phase leaves 'paused' and the lock re-confirms.
+// This is the direct assertion for the 瞬态视图暂停自动恢复 path.
+{
+  const page = makeLockPage({ order: [ref('mvs_b'), ref('mvs_a')] });
+  bootRows(page, ['mvs_b', 'mvs_a'], page.host);
+  paintAll(page);
+  lockButton(page, 'mvs_a').dispatch('click', { isTrusted: true, preventDefault() {}, stopPropagation() {} });
+  await settleAll();
+  page.api.topLockTick();
+  check('19.8a 锁顶被确认',
+    page.api.state.phase === 'confirmed' && page.api.state.confirmedAtTop === true,
+    'phase=' + page.api.state.phase + ' confirmed=' + page.api.state.confirmedAtTop);
+  // 宿主偷顶：mvs_a 被挤到下标 1（仍在列、非零位）。
+  setOrder(page.host, ['mvs_b', 'mvs_a']);
+  // 瞬时可信视图丢失：清空 DOM，一趟停在 view-unstable 暂停（保住意图）。
+  page.dom.root.childNodes.length = 0;
+  page.api.topLockTick();
+  check('19.8b 瞬时可信视图丢失 -> 停在 view-unstable 暂停且保住意图',
+    page.api.state.phase === 'paused' && page.api.state.reason === 'view-unstable'
+    && page.api.state.intentId === 'mvs_a',
+    page.api.state.phase + '/' + page.api.state.reason + ' intent=' + page.api.state.intentId);
+  // 视图恢复：重新挂回行（宿主序仍是 [mvs_b, mvs_a]，mvs_a 在零位之外）。
+  bootRows(page, ['mvs_b', 'mvs_a'], page.host);
+  paintAll(page);
+  page.api.topLockTick();
+  check('19.8c 视图恢复后相位离开 paused（瞬态恢复解除暂停，进入重确认）',
+    page.api.state.phase !== 'paused',
+    'phase=' + page.api.state.phase + ' reason=' + page.api.state.reason);
+  // 收稳：宿主补写的 mvs_a->raw[0] 换了新数组，再走一趟 tick 证实，锁顶重新确认。
+  await settleAll();
+  page.api.topLockTick();
+  check('19.8d 重新确认：phase 回到 confirmed 且 confirmedAtTop',
+    page.api.state.phase === 'confirmed' && page.api.state.confirmedAtTop === true,
+    'phase=' + page.api.state.phase + ' confirmed=' + page.api.state.confirmedAtTop);
 }
 
 // ===========================================================================

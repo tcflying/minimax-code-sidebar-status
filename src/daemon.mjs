@@ -605,7 +605,8 @@ export function createRefreshLoop({
         try {
           db.refresh();
           const session = getSession();
-          const newMain = observeNewMain(feed, db);
+          const newMain = feed ? feed.payload() : undefined;
+          const activeMeta = typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [];
           const boot = await session.evaluateWithRetry(
             // sentAt: A13 的起点。这一次【重新注入】本身就是最新的一次服务器刷新，
             // 所以时间戳取现在，而不是复用最初那次注入的时间。
@@ -615,6 +616,7 @@ export function createRefreshLoop({
               ...bootstrapConfig,
               // 重新注入也是一次投递：页面被换掉了，之前没送达的新会话要再送一遍。
               newMainSessions: newMain,
+              activeRunningMetadata: activeMeta.length ? activeMeta : undefined,
             })
           );
           if (!boot || boot.ok === true) {
@@ -783,10 +785,16 @@ export function createRefreshLoop({
     // The new-session channel is fed ONLY from a successful read, and it never
     // blocks the colour path: a broken metadata read just makes this round's
     // new payload unavailable, the dots keep flowing.
-    const newMain = observeNewMain(feed, db);
+    if (feed) observeNewMain(feed, db);
+    const newMain = feed ? feed.payload() : undefined;
     let expression;
     try {
-      expression = buildRefreshExpression(db.snapshot(), newMain);
+      const activeMeta = typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [];
+      expression = buildRefreshExpression(
+        db.snapshot(),
+        newMain ? newMain : undefined,
+        activeMeta.length ? activeMeta : undefined
+      );
     } catch (e) {
       // Synchronous failure (snapshot() threw): same channel.
       noteFailure('tick 异常', e);
@@ -945,6 +953,7 @@ async function main() {
       // initial.newMainSessions, and only the ids it really applied are
       // dropped from the pending list.
       newMainSessions: newMain,
+      activeRunningMetadata: typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [],
     })
   );
   log('注入结果:', JSON.stringify(boot));
@@ -959,7 +968,7 @@ async function main() {
     boot && boot.initial && boot.initial.newMainSessions,
     sentNewMainIds(newMain)
   );
-  if (args.activeBg) log('选中行底色:', args.activeBg); else log('选中行底色: rgba(10,10,10,0.10) + 蓝色左条（默认）');
+  if (args.activeBg) log('选中行底色:', args.activeBg); else log('选中行底色: rgba(239,68,68,0.50)（hover 0.56）+ 蓝色左条（默认）');
   log('done 点显示:', args.showDone ? '开' : '关（默认，只有绿/黄/红）');
   log('启动时折叠展开组:', args.collapse ? '开（主上要求：任何时候不自动展开）' : '关');
   log('running 行置顶:', args.reorder ? '开（默认开启；已知副作用见 page-script 注释，--no-reorder 可关）' : '关（--no-reorder 显式关闭）');

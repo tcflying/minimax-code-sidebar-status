@@ -196,9 +196,54 @@ export class StatusDb {
          AND kind = 'subagent'
        GROUP BY owner_session_id, kind
     `);
+    // ---- active-running channel: one count-bearing read per refresh ------
+    // The aggregates return COUNTS next to their values (vrows/turns/irows)
+    // so ambiguity is exposed, never resolved: a session with several
+    // unfinished view rows, several distinct current_turn_ids, or several
+    // unfinished (status='accepted') ingress rows is detectable, and the
+    // MIN() placeholders are only trusted by refresh() when their count is
+    // exactly 1. A finished turn leaves no 'accepted' ingress row and its
+    // view row has processing_finished_at_ms set, so both stay NULL here.
+    this._stmtActiveRunning = this.db.prepare(`
+      SELECT s.session_id AS id,
+             COALESCE(SUM(v_agg.vrows), 0)              AS vrows,
+             COUNT(DISTINCT v_agg.current_turn_id)       AS turns,
+             MAX(CASE WHEN v_agg.vrows = 1 AND v_agg.turns = 1 THEN v_agg.startedMs END) AS startedMs,
+             COALESCE(SUM(i_agg.irows), 0)              AS irows,
+             COUNT(DISTINCT i_agg.turn_id)              AS ingressTurns,
+             MAX(CASE WHEN i_agg.irows = 1 THEN i_agg.seq END) AS seq,
+             MAX(CASE WHEN i_agg.irows = 1 THEN i_agg.acceptedAtMs END) AS acceptedAtMs
+        FROM local_runtime_sessions s
+        LEFT JOIN (
+          SELECT q.session_id,
+                 q.current_turn_id,
+                 COUNT(*)                      AS vrows,
+                 1                             AS turns,
+                 MIN(q.processing_started_at_ms) AS startedMs
+            FROM local_runtime_query_view_states q
+           WHERE q.processing_finished_at_ms IS NULL
+           GROUP BY q.session_id, q.current_turn_id
+        ) v_agg ON v_agg.session_id = s.session_id
+        LEFT JOIN (
+          SELECT ti.session_id,
+                 ti.turn_id,
+                 COUNT(*)                AS irows,
+                 MIN(ti.accepted_sequence) AS seq,
+                 MIN(ti.accepted_at_ms)    AS acceptedAtMs
+            FROM local_runtime_turn_ingress ti
+           WHERE ti.status = 'accepted'
+           GROUP BY ti.session_id, ti.turn_id
+        ) i_agg ON i_agg.session_id = v_agg.session_id
+                 AND i_agg.turn_id = v_agg.current_turn_id
+       WHERE s.status = 'started'
+         AND s.archived = 0
+       GROUP BY s.session_id
+    `);
     this._map = new Map();
     /** Metadata rows of the last SUCCESSFUL refresh. See sessionMetadata(). */
     this._metadata = [];
+    /** Active-running records of the last SUCCESSFUL refresh. See activeRunningMetadata(). */
+    this._activeRunning = [];
     /** id -> { subagent, bash } for every session that owns live work. */
     this.waitingDetail = new Map();
     this.refresh();
@@ -356,10 +401,43 @@ export class StatusDb {
     this.waitingDetail = detail;
     StatusDb.applyWaitingOverlay(next, detail);
 
-    // One commit point: the map and the metadata move together, so a failed
-    // read can never leave one of them a generation ahead of the other.
+    // Active-running records for the started sessions, built from the
+    // count-bearing query above. No field is ever back-filled from
+    // createdAtMs or the sessions table's updated_at_ms: when the live turn
+    // state is missing, duplicated or contradictory the record says so with
+    // null fields and sortable=false.
+    const active = [];
+    for (const r of this._stmtActiveRunning.all()) {
+      const viewUnique = r.vrows === 1 && r.turns === 1;
+      const ingressUnique = r.irows === 1;
+      const seqOk = Number.isInteger(r.seq) && r.seq >= 0;
+      const startedOk = Number.isInteger(r.startedMs) && r.startedMs >= 0;
+      const acceptedOk = Number.isInteger(r.acceptedAtMs) && r.acceptedAtMs >= 0;
+      active.push({
+        id: r.id,
+        activeRunningSequence: ingressUnique && seqOk ? r.seq : null,
+        activeRunningSinceMs: viewUnique && startedOk ? r.startedMs : null,
+        sortable: viewUnique && ingressUnique && seqOk && startedOk && acceptedOk,
+      });
+    }
+    // Active sequence collision: two ids sharing one accepted sequence
+    // cannot both be sortable, so every related id is marked false instead
+    // of a winner being picked.
+    const seqCount = new Map();
+    for (const rec of active) {
+      if (!rec.sortable) continue;
+      seqCount.set(rec.activeRunningSequence, (seqCount.get(rec.activeRunningSequence) || 0) + 1);
+    }
+    for (const rec of active) {
+      if (rec.sortable && seqCount.get(rec.activeRunningSequence) > 1) rec.sortable = false;
+    }
+
+    // One commit point: the map, the metadata and the active-running records
+    // move together, so a failed read can never leave one of them a
+    // generation ahead of the others.
     this._map = next;
     this._metadata = metadata;
+    this._activeRunning = active;
     return this._map;
   }
 
@@ -397,6 +475,23 @@ export class StatusDb {
   sessionMetadata() {
     const src = this._metadata || [];
     return src.map((m) => ({ ...m }));
+  }
+
+  /**
+   * Active-running records of the last SUCCESSFUL refresh: one per session
+   * that is `started` (archived = 0) right now, shaped
+   * { id, activeRunningSequence, activeRunningSinceMs, sortable }.
+   *
+   * No title, no error, no body, no tokens. Missing, duplicated,
+   * contradictory or non-finite/negative live-turn state keeps the record
+   * with null fields and sortable=false; it is never back-filled from
+   * createdAtMs or the sessions table's updated_at_ms.
+   *
+   * Fresh copies of the records, exactly like sessionMetadata().
+   */
+  activeRunningMetadata() {
+    const src = this._activeRunning || [];
+    return src.map((r) => ({ ...r }));
   }
 
   /** Serialisable snapshot handed to the page. */
