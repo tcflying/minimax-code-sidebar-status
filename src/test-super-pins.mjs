@@ -22,7 +22,7 @@ function dispatchMouse(event) {
   return !event.defaultPrevented;
 }
 const window = {
-  MouseEvent,
+  MouseEvent, MutationObserver: observers.MutationObserver,
   localStorage: {
     getItem: k => storage.get(k) ?? null,
     setItem(k, v) {
@@ -36,7 +36,7 @@ const window = {
   addEventListener: windowEvents.addEventListener.bind(windowEvents),
   removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
 };
-const globals = { window, document, ...window, MutationObserver: observers.MutationObserver,
+const globals = { window, document, ...window,
   getComputedStyle: () => ({ position: 'relative' }), CSS: { escape: String } };
 function settle() {
   for (let i = 0; i < 12; i++) {
@@ -168,16 +168,15 @@ function check(ids) {
     assert.ok(host.contains(stars[0]) && !stars[0].disabled, 'misplaced or disabled star for ' + id);
   }
 }
-function unpinFromMenu(id, fromSuper, via = 'menu') {
-  function send(target, type, trusted = true) {
+function openPinMenu(id, fromSuper, source = list.querySelector('[data-session-id="' + id + '"]')) {
+  function send(target, type, trusted = true, key = 'Enter') {
     const event = new MouseEvent(type, { bubbles: true, cancelable: true,
-      button: type === 'contextmenu' ? 2 : 0, key: type === 'keydown' ? 'Enter' : undefined });
+      button: type === 'contextmenu' ? 2 : 0, key: type === 'keydown' ? key : undefined });
     event.isTrusted = trusted;
     return dispatchMouse.call(target, event);
   }
-  const source = list.querySelector('[data-session-id="' + id + '"]');
   const main = source.querySelector('[data-shortcut-session-target]');
-  const action = { label: '取消置顶', onClick: () => source.remove() };
+  const action = { label: list.contains(source) ? '取消置顶' : '置顶', onClick: () => source.remove() };
   const owner = fiber({ props: { menu: [action] } });
   attachFiber(main, fiber({ tag: 5, name: 'button', parent: owner }));
   function mountMenu() {
@@ -196,16 +195,35 @@ function unpinFromMenu(id, fromSuper, via = 'menu') {
     send(main, 'contextmenu');
     assert.equal(menus.pop()?.target, main);
   }
-  let menu = mountMenu();
-  if (via === 'remount') {
-    assert.match(menu.textContent, /取消超级置顶/, 'first popup before host remount');
-    menu.remove();
-    menu = mountMenu(); // Same owner and host action, fresh portal and menu items.
+  return { source, send, mountMenu };
+}
+
+const promoteLabel = '加入超级置顶';
+function itemsNamed(menu, text) {
+  return Array.from(menu.querySelectorAll('[role="menuitem"]')).filter(item => item.textContent.trim() === text);
+}
+
+function remountMenu(menu, mountMenu, gap) {
+  menu.remove();
+  if (gap) {
     window.__mmxStatus.refresh({});
     settle();
   }
+  return mountMenu(); // Same owner and action, no second right click.
+}
+
+function unpinFromMenu(id, fromSuper, via = 'menu') {
+  const { source, send, mountMenu } = openPinMenu(id, fromSuper);
+  let menu = mountMenu();
+  if (via === 'remount' || via === 'gap') {
+    assert.match(menu.textContent, /取消超级置顶/, 'first popup before host remount');
+    menu = remountMenu(menu, mountMenu, via === 'gap');
+    window.__mmxStatus.refresh({});
+    settle();
+  }
+  assert.equal(itemsNamed(menu, promoteLabel).length, fromSuper ? 0 : 1);
   const text = fromSuper ? '取消超级置顶' : '取消置顶';
-  const cancel = menu.querySelectorAll('.ant-dropdown-menu-item').find(n => n.textContent.includes(text));
+  const [cancel] = itemsNamed(menu, text);
   assert.ok(cancel, via + ' expected ' + text + ', got ' + menu.textContent);
   const target = cancel.querySelector('.matrix-menu-item') || cancel;
   if (fromSuper) {
@@ -217,6 +235,7 @@ function unpinFromMenu(id, fromSuper, via = 'menu') {
     check(JSON.parse(saved));
     assert.equal(send(target, via === 'enter' ? 'keydown' : 'click'), false, 'intercept host unpin');
   } else send(target, 'click');
+  assert.equal(list.contains(source), fromSuper, 'only native unpin removes the ordinary pin');
   menu.remove();
   settle();
 }
@@ -288,6 +307,50 @@ try {
   list.insertBefore(row('d'), list.firstElementChild);
   settle();
   check(order);
+  const outside = row('outside');
+  root.appendChild(outside);
+  const otherMenu = openPinMenu('outside', false, outside).mountMenu();
+  assert.equal(itemsNamed(otherMenu, promoteLabel).length, 0);
+  otherMenu.remove();
+  outside.remove();
+  for (const [key, gap] of [[null, false], [null, true], ['Enter'], [' ']]) {
+    const { source, send, mountMenu } = openPinMenu('d', false);
+    let menu = mountMenu();
+    const labels = menu.querySelectorAll('[role="menuitem"]').map(item => item.textContent.split('（')[0]);
+    assert.ok(labels.includes('到最顶') && labels.includes('永久置顶到最顶'), menu.textContent);
+    assert.equal(itemsNamed(menu, promoteLabel).length, 1, 'ordinary pin offers one ' + promoteLabel);
+    if (!key) menu = remountMenu(menu, mountMenu, gap);
+    for (const text of ['取消置顶', promoteLabel]) {
+      assert.equal(itemsNamed(menu, text).length, 1, (gap ? 'gap' : 'menu') + ' expected one ' + text);
+    }
+    const [item] = itemsNamed(menu, promoteLabel);
+    const writes = pinWrites;
+    const activate = trusted => send(item, key ? 'keydown' : 'click', trusted, key);
+    if (key) {
+      document.activeElement = itemsNamed(menu, '取消置顶')[0];
+      activate(true);
+      settle();
+      assert.equal(pinWrites, writes, 'unfocused menu item must not promote');
+      document.activeElement = item;
+    }
+    activate(false);
+    settle();
+    assert.equal(pinWrites, writes);
+    check(order);
+    activate(true);
+    settle();
+    assert.equal(pinWrites, writes + 1);
+    assert.ok(list.contains(source));
+    check([...order, 'd']);
+    activate(true);
+    settle();
+    assert.equal(pinWrites, writes + 1);
+    check([...order, 'd']);
+    delete document.activeElement;
+    menu.remove();
+    unpinFromMenu('d', true);
+    check(order);
+  }
   const rows = list.children, cases = new Set();
   for (const a of rows) for (const b of rows) if (a !== b) {
     for (const c of rows) if (c !== a && c !== b) {
@@ -438,7 +501,7 @@ try {
   unpinFromMenu('d', false);
   assert.equal(list.querySelector('[data-session-id="d"]'), null, 'ordinary unpin reaches host');
   const original = [...list.children];
-  for (const via of ['star', 'menu', 'enter', 'remount']) {
+  for (const via of ['star', 'menu', 'enter', 'gap', 'remount']) {
     check(['e', 'a', 'b']);
     if (via === 'star') star(panel(), 'a');
     else unpinFromMenu('a', true, via);

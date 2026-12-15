@@ -985,11 +985,15 @@ function __mmxStatusMain(cfg) {
       var row = b.closest('[data-session-id]');
       if (!remove && (!row || bucketsOf(row) !== id || !row.closest('[data-pinned-section]'))) return;
       if (remove) return removeSuperPin(id);
-      if (superIds.indexOf(id) >= 0) return;
-      superIds.push(id);
-      saveSuperPins();
+      addSuperPin(id);
     });
     return b;
+  }
+
+  function addSuperPin(id) {
+    if (superIds.indexOf(id) >= 0) return;
+    superIds.push(id);
+    saveSuperPins();
   }
 
   function removeSuperPin(id) {
@@ -4047,9 +4051,11 @@ function __mmxStatusMain(cfg) {
     var m = superMenu;
     if (!m) return;
     superMenu = null;
+    if (m.until) window.clearTimeout(m.timer);
     document.removeEventListener('click', onSuperMenuAction, true);
     document.removeEventListener('keydown', onSuperMenuAction, true);
-    if (m.label.textContent === m.text) m.label.textContent = m.original;
+    if (m.add) m.add.remove();
+    else if (m.label.textContent === m.text) m.label.textContent = m.original;
   }
 
   function superMenuSource(row, id, owner) {
@@ -4058,8 +4064,15 @@ function __mmxStatusMain(cfg) {
       superSource(id) === row && rowMenuFiber(row) === owner;
   }
 
-  function bindSuperMenu(ul, row, id, owner) {
-    if (!superMenuSource(row, id, owner)) return;
+  function canPromote(row, id, owner) {
+    var star = typeof superButtons !== 'undefined' && superButtons.get(row);
+    return star && !star.disabled && star.isConnected && row.contains(star) && star.getAttribute('data-mmx-super-toggle') === id &&
+      bucketsOf(row) === id && row.closest('[data-pinned-section]') && superTarget(row) &&
+      superIds.indexOf(id) < 0 && rowMenuFiber(row) === owner;
+  }
+
+  function bindSuperMenu(ul, row, id, owner, fromSuper) {
+    if (!(fromSuper ? superMenuSource : canPromote)(row, id, owner)) return;
     var labels = ul.querySelectorAll('.matrix-menu-item');
     for (var i = 0; i < labels.length; i++) {
       var label = labels[i], item = label.closest('.ant-dropdown-menu-item');
@@ -4071,7 +4084,18 @@ function __mmxStatusMain(cfg) {
       }
       var original = label.textContent, text = original.replace('取消置顶', '取消超级置顶');
       superMenu = { ul: ul, row: row, id: id, owner: owner, item: item, label: label, original: original, text: text };
-      label.textContent = text;
+      if (fromSuper) label.textContent = text;
+      else {
+        var add = superMenu.add = document.createElement('li');
+        add.className = 'ant-dropdown-menu-item';
+        add.setAttribute('role', 'menuitem');
+        add.setAttribute('tabindex', '0');
+        var inner = document.createElement('div');
+        inner.className = 'matrix-menu-item px-2 py-1 flex items-center desktop-text-ui-body';
+        inner.textContent = '加入超级置顶';
+        add.appendChild(inner);
+        ul.appendChild(add);
+      }
       document.addEventListener('click', onSuperMenuAction, true);
       document.addEventListener('keydown', onSuperMenuAction, true);
       return;
@@ -4084,9 +4108,21 @@ function __mmxStatusMain(cfg) {
     var m = superMenu;
     if (!m) return;
     var ul = popupForMenu(m.owner);
-    if (ul === m.ul && ul.contains(m.item) && m.item.contains(m.label) && m.label.textContent === m.text) return m;
+    if (m.add && !canPromote(m.row, m.id, m.owner)) return clearSuperMenu();
+    // A portal replacement can span frames. Only a detached popup gets a
+    // short grace period. The existing page observer notices its replacement.
+    if (m.until && Date.now() >= m.until) return clearSuperMenu();
+    if (!ul && !m.ul.isConnected && (m.add || superMenuSource(m.row, m.id, m.owner))) {
+      if (!m.until) {
+        m.until = Date.now() + 250;
+        m.timer = window.setTimeout(function () { if (superMenu === m) clearSuperMenu(); }, 250);
+      }
+      return m;
+    }
+    if (!m.until && ul === m.ul && ul.contains(m.item) && m.item.contains(m.label) &&
+        (m.add ? ul.contains(m.add) && m.label.textContent === m.original : m.label.textContent === m.text)) return m;
     clearSuperMenu();
-    if (ul) bindSuperMenu(ul, m.row, m.id, m.owner);
+    if (ul && (m.add || superMenuSource(m.row, m.id, m.owner))) tryInjectTopmost(m.row, m.id, !m.add);
     return superMenu;
   }
 
@@ -4097,16 +4133,19 @@ function __mmxStatusMain(cfg) {
       clearSuperMenu();
       return;
     }
+    if (m.until) return;
     if (ev.type === 'keydown' && ev.key !== 'Enter' && ev.key !== ' ' && ev.key !== 'Spacebar') return;
-    if (!m.item.contains(ev.target)) return;
+    if (!(m.add || m.item).contains(ev.target)) return;
+    if (m.add && ev.type === 'keydown' && document.activeElement !== m.add) return;
     // Capture before React's delegated click and rc-menu's keyboard handler.
     ev.preventDefault();
     ev.stopImmediatePropagation();
     if (!ev.isTrusted || disposed || ev.repeat) return;
-    if (!superMenuSource(m.row, m.id, m.owner)) return;
+    if (!m.add && !superMenuSource(m.row, m.id, m.owner)) return;
     clearSuperMenu();
     closeHostMenu(m.owner);
-    removeSuperPin(m.id);
+    if (m.add) addSuperPin(m.id);
+    else removeSuperPin(m.id);
   }
 
   function clearTopmostItems() {
@@ -4129,7 +4168,7 @@ function __mmxStatusMain(cfg) {
       return false;
     }
     var id = sessionId || row.getAttribute('data-session-id');
-    if (fromSuper && !superMenu) bindSuperMenu(ul, row, id, menuFiber);
+    if (!superMenu) bindSuperMenu(ul, row, id, menuFiber, fromSuper);
     var cap = topLockBlocksTopmost(topmostCapability(row), id);
     topmostReason(cap.reason);
     var existing = ul.querySelector('li[' + TOPMOST_ATTR + ']');
