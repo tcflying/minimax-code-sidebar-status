@@ -1,7 +1,7 @@
 # MiniMax Code 侧边栏会话状态点 —— 完整实现教程
 
 > 给 MiniMax Code 桌面端侧边栏的每个会话加一个状态小圆点：
-> 🟢 正在跑 / 🟠 被中断需处理 / 🟡 在等子 agent / 🔴 出错。
+> 青绿竖条表示正在跑，琥珀色竖条表示在等子 agent，紫点表示中断需处理，红点表示出错。
 >
 > **不修改 `app.asar` 一个字节**，不改 Agent Runtime、权限和业务逻辑，可一键完全还原。
 > 附赠「永不自动展开」守卫、重启自愈链路、顶部「N 个运行中 · M 个在等子任务」汇总条。
@@ -15,13 +15,13 @@
 | 需求 | 官方能力能做到吗 | 本方案 |
 |---|---|---|
 | 会话行加状态点 | ❌ 无任何 UI 扩展点 | ✅ CDP 注入，已实测 |
-| running 一眼可见 | ❌ 无 | ✅ 四重信号：发光竖条 + 整行淡绿底 + 绿标题 + 呼吸动画 |
+| running 一眼可见 | ❌ 无 | ✅ 四重信号：青绿竖条 + 未选中时的淡青绿底和青绿标题 + 呼吸动画 |
 | 一眼看到"有几个在跑" | ❌ 无 | ✅ 顶部「N 个运行中」汇总条 |
-| 等子 agent 的会话也看得见 | ❌ 无 | ✅ 新增 `waiting` 黄色桶，本行同样置顶（见 15.6） |
+| 等子 agent 的会话也看得见 | ❌ 无 | ✅ 新增 `waiting` 琥珀色桶，本行同样置顶（见 15.6） |
 | **云端会话也有状态点** | ❌ 云端行 id 不在本地库，永无状态 | ✅ 订阅宿主事件总线累积状态，**倒序重放防复活**（见 15.7） |
 | running 行自动置顶 | ❌ 无 | ✅ **搬 DOM 排序，不改宿主样式**（默认开启，`--no-reorder` 可关，见 15.5） |
 | 侧边栏按状态筛选 | ⚠️ 内置筛选器**不覆盖置顶区** | ✅ 两个区域都覆盖 |
-| 选中行底色加深 | ⚠️ 应用默认 `rgba(10,10,10,0.04)`，很淡 | ✅ 覆盖为 10% + 蓝色左条，可调 |
+| 选中行底色加深 | ⚠️ 应用默认 `rgba(10,10,10,0.04)`，很淡 | ✅ 柔蓝底 + 蓝色左条，可调 |
 | 会话永不自动展开 | ❌ 应用强制行为，无设置 | ✅ 持续无条件折叠守卫 |
 | 重启后还能用 | ❌ 官方更新器会覆盖快捷方式 | ✅ 改名 `mmx-fix` + 四层自愈链路，见 14 |
 | 不改本体 | — | ✅ 零字节改动 |
@@ -248,22 +248,19 @@ child:   parent_session_id 非空 517 条（子代理）；另有 archived<>0 �
 ### 5.3 关键设计判断
 
 **`aborted` 不算"暂停"。** 173 个 `aborted` 是用户主动取消的，属**终态**；
-把它们标橙会淹掉 122 个真正需要关注的 `interrupted`（运行时重启导致 turn 未完成）。
+把它们标成紫点会淹掉 122 个真正需要关注的 `interrupted`（运行时重启导致 turn 未完成）。
 
 | 桶 | 判定 | 颜色 |
 |---|---|---|
-| running | `status = 'started'` | 🟢 绿（带呼吸动画） |
-| waiting | 有子会话或子 agent 后台任务在跑（**判据不要求**父会话自己是 `started`，见 5.4） | 🟡 黄（带慢呼吸动画） |
-| paused | `status = 'interrupted'` | 🟠 橙点 |
+| running | `status = 'started'` | 青绿竖条（带呼吸动画） |
+| waiting | 有子会话或子 agent 后台任务在跑（**判据不要求**父会话自己是 `started`，见 5.4） | 琥珀色竖条（带慢呼吸动画） |
+| paused | `status = 'interrupted'` | 紫点 |
 | error | `status = 'error'` 或 `outcome = 'failed'` | 🔴 红 |
 | done | `status='idle'` 且 `outcome='completed'` | 无点（默认） |
 | idle | 其余（含 aborted） | 无点 |
 
-> ⚠️ **颜色重新分配过，别照着旧文档认。** `paused` 原来是 🟡 黄，
-> 现在让给了 `waiting`，`paused` 改成 🟠 橙。两套语义必须分开：
-> 看到**橙点**想到 paused（这行需要我处理），看到**黄底**想到 waiting（这行在等我）。
-> 同一份文档里两个都叫黄会直接导致误读。橙色沿用应用自己的
-> `var(--orange_400,#f59e0b)`，黄色见 15.6。
+> 超级置顶区默认用雾蓝底，选中行用柔蓝底和蓝色左条。侧栏配色随浅色、深色主题切换。
+> 按住超级置顶区的会话标题拖到蓝线位置，松手即可保存顺序，单击标题仍可打开会话，点击星标或右键选择「取消超级置顶」可退回普通置顶，再选「取消置顶」才会解除置顶。
 
 `--show-done` / `--show-aborted` 两个开关可以放宽。
 
@@ -289,9 +286,9 @@ SELECT 1 FROM local_runtime_background_tasks
 
 A 或 B 任一成立即判 `waiting`。
 
-#### 但判据命中 ≠ 一定染黄：还有一道优先级
+#### 但判据命中 ≠ 一定显示为 waiting：还有一道优先级
 
-判据只是"这个会话名下有活"。真正决定**画不画黄**的是 overlay 的优先级：
+判据只是"这个会话名下有活"。真正决定**是否显示 waiting**的是 overlay 的优先级：
 
 ```
 活 error  >  running  >  paused  >  waiting  >  陈旧 error  >  done / idle
@@ -305,17 +302,17 @@ A 或 B 任一成立即判 `waiting`。
 | 做法 | 实测后果 |
 |---|---|
 | ❌ 无条件 overlay | 根会话 `mvs_743fa8` 自身 `status='started'` 且有 2 个活着的子 agent，**用户自己那一行整个工作期间一直是黄的** |
-| ✅ 加优先级守卫 | 自己 turn 还在跑就是 `running`（绿），只有**已经把控制权交还**的会话才转黄 |
+| ✅ 加优先级守卫 | 自己 turn 还在跑就是 `running`（青绿），只有**已经把控制权交还**的会话才转为 waiting |
 
 根会话干活时**几乎总是**有子 agent，所以不设守卫的话 `waiting` 会变成一个常亮颜色，
-绿色 `running` 也就失去了意义。上游三个桶一个都不许被盖，理由各不相同：
+青绿色 `running` 也就失去了意义。上游三个桶一个都不许被盖，理由各不相同：
 
 | 桶 | 为什么不能被 waiting 盖掉 |
 |---|---|
 | 活 `error` | **正在发生的失败不能被一个更平静的颜色盖掉**——红是最高优先级 |
 | `running` | turn 还在执行，它**根本没在等任何东西** |
 | `paused` | 中断态是**等用户处理**的，涂成"在等子任务"等于**把待办抹掉** |
-| done / idle | 无信息可遮蔽，**允许**被 waiting 接走（这才轮到黄出场） |
+| done / idle | 无信息可遮蔽，**允许**被 waiting 接走 |
 
 **陈旧 error 必须让位于黄（2026-10-03 真机案例，`mvs_1feaae52`「MMX Code 远程web版」）**：
 会话 `status='idle'`、`terminal_outcome='completed'`，但 `error_message` 里躺着早前一次
@@ -331,8 +328,8 @@ BYOK 429 限流失败的残留文本；与此同时它的 **Agent Team 两个子
 > 把两者混为一谈，正是上面那个"用户自己那行一直黄着"的 bug 的成因。
 >
 > 优先级顺序写在 `status-db.mjs` 的注释里，并由 `test-waiting-bucket.mjs` 逐条断言：
-> `error 优先于 waiting（红不被黄盖掉）`、
-> `paused 优先于 waiting（橙色中断态是待用户处理，不该被盖）`、
+> `error 优先于 waiting（红点不被琥珀色竖条盖掉）`、
+> `paused 优先于 waiting（紫色中断态是待用户处理，不该被盖）`、
 > `running 优先于 waiting`、
 > `陈旧 error_message（status=idle）+ 活子 agent -> waiting 接管`、
 > `status=error 的活错误 + 活子 agent -> 仍 error（红不被盖）`、
@@ -352,7 +349,7 @@ BYOK 429 限流失败的残留文本；与此同时它的 **Agent Team 两个子
 其中 **3 个是纯误判**——它们只是留了个后台 shell 命令在跑，并没有子 agent。
 本机复测（5.2 那张表）同样是 **4 个候选里 3 个是 bash**。
 `bash` 与 `subagent` 全表累计 7631 : 377（约 20 倍），
-不过滤等于"**任何长时间 shell 都会把一行染黄**"，误报率 75%。
+不过滤等于"**任何长时间 shell 都会把一行标为 waiting**"，误报率 75%。
 （本机复测的绝对数字会随"此刻谁在跑"浮动，但**比例稳定落在 75%~80% 区间**。）
 
 #### 不加 TTL，因为子 agent 没有心跳
@@ -364,7 +361,7 @@ BYOK 429 限流失败的残留文本；与此同时它的 **Agent Team 两个子
 |---|---|
 | **绝不能用 `updated_at_ms` 判断任务是否还新鲜** | 它不更新，拿它当心跳会把活着的任务判死 |
 | **不能加 TTL 兜底** | 会误杀"主 agent 合法地等一个子 agent 十几分钟" |
-| **孤儿 running 行会永远显示黄色** | 宿主崩溃留下的行不会自愈——但这是**更安全的失败方向**：宁可多显示，不可漏显示 |
+| **孤儿 running 行会永远显示琥珀色** | 宿主崩溃留下的行不会自愈——但这是**更安全的失败方向**：宁可多显示，不可漏显示 |
 
 ### 5.5 只读打开很重要
 
@@ -978,9 +975,9 @@ node daemon.mjs
   --no-collapse     关闭"永不展开"守卫
   --reorder         开启"running 行置顶"（默认已开，写出来只为兼容旧脚本；见 15.5 事故史）
   --no-reorder      显式关闭（逃生舱，平时不需要传）
-  --active-bg <css>       选中行底色（默认 rgba(10,10,10,0.10)）
-  --active-bg-hover <css> 选中行 hover 底色（默认 rgba(10,10,10,0.14)）
-  --active-bar <css>      选中行左侧色条（默认 rgba(0,148,252,0.90)，传 transparent 关掉）
+  --active-bg <css>       选中行底色（默认 light-dark(#d7e9ff,#25456b)）
+  --active-bg-hover <css> 选中行 hover 底色（默认 light-dark(#cce3ff,#2b507b)）
+  --active-bar <css>      选中行左侧色条（默认 light-dark(#2876d9,#75b6ff)，传 transparent 关掉）
 ```
 
 > 默认端口是 **9331**，与 `launch-mmx-status.ps1:281` 的兜底一致。
@@ -1019,7 +1016,7 @@ node watchdog.mjs
 ### 选中行底色
 
 应用自己的选中底色是 `rgba(10,10,10,0.04)`——只有 4% 不透明度，在高 DPI 屏上几乎看不出来。
-本工具把它加深到 **10%** 并加一条 **3px 蓝色左边条**。
+本工具默认使用**柔蓝底色**，并加一条 **3px 蓝色左边条**。
 
 **怎么找到的**：`[data-session-id]` 行本身既没有 class 也没有背景，
 `aria-current` / `data-active` 都不在它上面。最终在源码里挖到判据——
@@ -1038,7 +1035,7 @@ node watchdog.mjs
 }
 ```
 
-实测：覆盖前 `rgba(10,10,10,0.04)` → 覆盖后 `rgba(10,10,10,0.1)`，
+旧版实测：覆盖前 `rgba(10,10,10,0.04)` → 覆盖后 `rgba(10,10,10,0.1)`，
 `boxShadow` 出现 `rgba(0,148,252,0.9) 3px 0px 0px 0px inset`，
 未选中行不受影响（`verify-active-bg.mjs` 自动断言这一点）。
 
@@ -1459,7 +1456,7 @@ error    21 个
 
 ### 15.2 解法：running 用形状而非颜色区分
 
-四种信号叠在一起，任意两种失效都还能读出来：
+旧版实测如下，现行配色见下方对照表：
 
 | 通道 | 实现 | 实测值 |
 |---|---|---|
@@ -1481,23 +1478,10 @@ error 圆点 6px → 8px；paused 保持 6px；done 不显示。
 | 通道 | running | waiting | 为什么 |
 |---|---|---|---|
 | 形状 | 4px 竖条 | **4px 竖条（一致）** | 一眼读作"同类重要"，不新增需要学习的形状 |
-| 渐变 | `linear-gradient(180deg,#4ade80,#16a34a)` | `linear-gradient(180deg,#fde047,#eab308)` | yellow-300 → yellow-500 |
-| 整行底色 | `rgba(34,197,94,0.10)` | **`rgba(234,179,8,.10)`** | **同 alpha**，视觉重量一致 |
-| 标题色 | `#15803d`（硬编码） | `var(--yellow_700,#a16207)` | 走主题变量 |
+| 竖条色 | 青绿 | 琥珀色 | 区分运行和等待 |
+| 整行底色 | 淡青绿 | 淡琥珀色 | 选中时统一用柔蓝底 |
+| 标题色 | `var(--mmx-run-text)` | `var(--mmx-wait-text)` | 未选中时随浅色、深色主题切换 |
 | 呼吸 | `__mmxBar 1.6s` | **`__mmxBar 2.2s`** | 刻意更慢：这行自己没在干活，只是占位 |
-
-⚠️ **黄色是刻意挑的，不是随手拿的。** `paused` 用的是 `var(--orange_400,#f59e0b)`，
-那是**琥珀色**，和朴素黄（`#facc15` / `#eab308`）色相几乎重合。两个桶都画黄色竖条
-在侧边栏上分不出来。所以 waiting 的渐变和底色**都往 yellow-500 偏**，
-和 paused 拉开距离。这一点必须写进文档，否则下一个人会以为作者随便挑了个黄。
-
-> ⚠️ **既有局限（不是本次引入，但既然记录视觉就该记下）：**
-> 上表 running 的标题文字色是**硬编码 `#15803d`**（深绿），直接写在 CSS 里，
-> 而整个 `src/` **没有任何 `prefers-color-scheme` 主题适配**。
-> 后果是**深色主题下这个深绿文字基本读不出来**（浅底深字的设计被反过来用）。
-> waiting 的标题色走 `var(--yellow_700,#a16207)` 主题变量，没有这个问题。
-> 要修就得给两桶都补主题分支，属于独立的待办，**不要在改 waiting 时顺手改它**——
-> 那会同时动到 running 的既有像素。
 
 ### 15.3 顶部「N 个运行中」汇总条
 
@@ -1872,13 +1856,13 @@ local_runtime_background_tasks → 有没有 status='running' 的子 agent 任�
 1. **判据里不要写 `status='started'` 这个准入条件。**
    写上就漏掉了用户真正要的那一半场景（turn 已结束、子 agent 还在跑）。
    ⚠️ 但这**不等于**"`started` 被忽略"——`running` 在优先级里**排在 waiting 前面**，
-   正在跑的会话保持绿色。**"判据不要求"和"优先级不覆盖"是两件事**，
+   正在跑的会话保持青绿色。**"判据不要求"和"优先级不覆盖"是两件事**，
    只做前一半不做后一半，就会得到"用户自己干活时那行一直黄着"。
 2. **`kind='subagent'` 是语义过滤，不是性能优化。**
    `bash` : `subagent` 全表累计 7631 : 377；不过滤的误报率是 75%。
    用户要的是"我在等子 agent"，不是"我留了个 build 在跑"。
 3. **不要加 TTL，不要用 `updated_at_ms`。**
-   子 agent running 行没有心跳，两个都会误杀长任务。孤儿行永远黄着是可接受的失败方向。
+   子 agent running 行没有心跳，两个都会误杀长任务。孤儿行一直显示 waiting 是可接受的失败方向。
 4. **置顶护栏 `REORDER_MAX_ROOTS=128` / `REORDER_MAX_MOVES=32` 一个字都没改，也不许改。**
    （MOVES 是 `16 -> 32` 改过来的，**那次改动在加 waiting 桶时就已经做完**，
    早于本轮；本轮只是把文档里的 16 改回来。）
@@ -1890,7 +1874,7 @@ local_runtime_background_tasks → 有没有 status='running' 的子 agent 任�
 `applyWaitingOverlay` 只对**当前查询结果里确实存在**的会话行改桶。
 如果判据命中的会话 id 不在 `local_runtime_sessions` 的结果集里
 （实测遇到过一次：owner 有一行 running 的 subagent 任务，但该 session 行不在表内），
-这一行**不会被画成黄色**——`if (!cur) continue;` 直接跳过。
+这一行**不会显示为 waiting**——`if (!cur) continue;` 直接跳过。
 这是刻意的：画一个侧边栏上根本不存在、也点不进去的行没有意义。
 但它意味着"waiting 的行数"可能少于"判据命中的会话数"，排查时别把这当成 bug。
 
@@ -3103,9 +3087,9 @@ CE2 确实「不符合预期」）。所以 CE2 改成在 fiber 上清掉回调�
 
 | 你看到的 | bucket | 精确触发条件（源码） | **不等于** |
 |---|---|---|---|
-| **绿色满高发光竖条** + 整行淡绿底 + 绿标题 | `running` | `status = 'started'`（`bucketFor` 第 80 行） | 不等于「有输出」「快完成了」；`started` 只说明这一轮在执行 |
-| **黄色满高竖条** | `waiting` | 父**不在**执行，**但有归属 subagent 在跑的证据**：`local_runtime_sessions` 里 `parent_session_id` 非空且 `status='started'` 且 `archived=0`；或 `local_runtime_background_tasks` 里 `kind='subagent'` 且 `status='running'` 且 `ended_at_ms IS NULL` | **不等于**「在等你点审批」；**不等于**「有个 bash 在跑」——`kind='subagent'` 这个过滤是承重的（见下方注）；**也不等于**父会话 idle 一定是它在等 |
-| **橙色小圆点** | `paused` | `status = 'interrupted'`（第 81 行）——运行期被重启打断，这一轮没跑完 | 不等于「用户主动取消」 |
+| **青绿竖条**，未选中时配淡青绿底和青绿标题 | `running` | `status = 'started'`（`bucketFor` 第 80 行） | 不等于「有输出」「快完成了」；`started` 只说明这一轮在执行 |
+| **琥珀色竖条** | `waiting` | 父**不在**执行，**但有归属 subagent 在跑的证据**：`local_runtime_sessions` 里 `parent_session_id` 非空且 `status='started'` 且 `archived=0`；或 `local_runtime_background_tasks` 里 `kind='subagent'` 且 `status='running'` 且 `ended_at_ms IS NULL` | **不等于**「在等你点审批」；**不等于**「有个 bash 在跑」——`kind='subagent'` 这个过滤是承重的（见下方注）；**也不等于**父会话 idle 一定是它在等 |
+| **紫色小圆点** | `paused` | `status = 'interrupted'`（第 81 行）——运行期被重启打断，这一轮没跑完 | 不等于「用户主动取消」 |
 | **（默认什么都不画）** | `idle` | `aborted`（用户取消是**终态**不是暂停），`includeAborted` 才点亮成 `paused`（第 82 行） | 不等于「已完成」 |
 | **红色圆点**（比其它点大一档） | `error` | 现状是 `status ∈ {error, failed}` **或** `terminal_outcome='failed'`（第 79 行）**或** 有非空 `error_message`（第 83 行） | **这一格的现状有已知缺陷**，见 15.16.3；不要把它当成「这一轮刚失败」 |
 | **灰色小圆点** | `done` | `idle` + `terminal_outcome='completed'`（第 84 行），**且 `--show-done` / `showDone` 打开**（`page-script.mjs` 里 `if (bucket === 'done' && !cfg.showDone) bucket = undefined;`） | 默认不开；**灰点不是「刚完成」的实时信号** |
@@ -3124,7 +3108,7 @@ CE2 确实「不符合预期」）。所以 CE2 改成在 fiber 上清掉回调�
 
 | 云端事件 | 本工具映射结果 |
 |---|---|
-| `session.start` | `running`（绿竖条，与本地同形） |
+| `session.start` | `running`（青绿竖条，与本地同形） |
 | `session.error` | `error`（红） |
 | `session.finish` / `session.abort` | **从 Map 移除 ＝ 不画点** |
 | 其它（`created` / `title_updated` / `pinned_updated` …） | 忽略 |
@@ -3789,8 +3773,8 @@ minimax-code-sidebar-status/
 | 侧边栏完全没有状态点 | 14 章自愈链路；`logs\daemon-*.log` 0 字节 = import 阶段死了，先查 page-script 语法（14.7） |
 | 置顶的会话切换云端/本地时闪一下又折叠 | 8.4（attribute observer，已归零；若复现抓 `scrollHeight` 逐帧证据） |
 | 切云端再回本地，置顶区缩回 6 条 + 「更多」 | 8.5（pinned-more 展开记忆：localStorage 记住真实点击，重挂后自动点开） |
-| 子 agent 在跑但行不黄（反而红点） | 15.6（陈旧 error_message 让位于活子代理；`waitingOnScreen` 应 ≥1） |
-| 已完成的云端会话一直绿点不消失 | 15.7 倒序重放（test-cloud-bucket 第 4c 节是回归锁） |
+| 子 agent 在跑但未显示琥珀色竖条（反而红点） | 15.6（陈旧 error_message 让位于活子代理；`waitingOnScreen` 应 ≥1） |
+| 已完成的云端会话仍显示青绿竖条 | 15.7 倒序重放（test-cloud-bucket 第 4c 节是回归锁） |
 | daemon 越积越多 / 空转不停 | daemon 240 次上限自退 + watchdog 握手（14.7 / 14.8） |
 | 双 daemon 打架 | 14.8 竞态握手；`logs\watchdog.log` 里应有"让启动器完成"字样 |
 

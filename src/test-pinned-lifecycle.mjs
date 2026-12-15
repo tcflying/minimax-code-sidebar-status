@@ -906,6 +906,31 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
     const style = dom.getElementById('mmx-status-style');
     check('8.7 前置：自有样式表挂上了', !!style, 'style=' + !!style);
     const css = String(style ? style.textContent : '');
+    const custom = { activeBg: '#123456', activeBgHover: '#234567', activeBar: '#345678' };
+    const customCss = boot({}, [], custom).dom.getElementById('mmx-status-style').textContent;
+    // 普通标题取 --mmx-title，超级置顶继承 color。悬停需按自己的底色选字色。
+    const mixedCss = boot({}, [], { activeBg: '#fff', activeBgHover: '#123' })
+      .dom.getElementById('mmx-status-style').textContent;
+    for (const [sheet, hover, ink, label] of [[customCss, false, '#fff', '#123456'],
+      [mixedCss, false, '#000', '#fff'], [mixedCss, true, '#fff', '#123 悬停']]) {
+      const rules = sheet.split('}').map(rule => rule.trim().split('{'));
+      for (const [selector, prop] of [['[data-session-id] button.bg-bg_interaction_tertiary_hover', '--mmx-title'],
+        ['#mmx-super-pins .mmx-super-active', 'color']]) {
+        check('8.7 ' + label + ' 底色搭配 ' + ink + ' 前景 ' + selector, rules.some(([targets, body]) =>
+          targets.split(',').some(s => s.trim().startsWith(selector) && s.trim().endsWith(':hover') === hover)
+          && body?.split(';').includes(prop + ':' + ink)));
+      }
+    }
+    check('8.7 选中底色、悬停和竖条接受自定义配置',
+      customCss.includes('--mmx-active-bg: ' + custom.activeBg + ';')
+      && customCss.includes('--mmx-active-bg-hover: ' + custom.activeBgHover + ';')
+      && customCss.includes('--mmx-active-bar: ' + custom.activeBar + ';'));
+    for (const selector of ['[data-session-id] button.bg-bg_interaction_tertiary_hover', '#mmx-super-pins .mmx-super-active']) {
+      const rules = customCss.split('}').map(rule => rule.trim()).filter(rule => rule.startsWith(selector));
+      check('8.7 选中底色和竖条共用配置 ' + selector, rules.some(rule => rule.includes('var(--mmx-active-bg)')
+        && rule.includes('var(--mmx-active-bar')));
+      check('8.7 悬停共用配置 ' + selector, rules.some(rule => rule.includes(':hover{') && rule.includes('var(--mmx-active-bg-hover)')));
+    }
     const base = (css.match(/\[data-mmx-dot\]\{([^}]*)\}/) || [])[1];
     check('8.7 前置：基础 dot 规则切到了', typeof base === 'string', JSON.stringify(base));
     // 风险自查：F4b 改的是 dot 自己那一行。红锁按钮与宿主的原生按钮各有各的规则，

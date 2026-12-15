@@ -303,20 +303,28 @@ console.log('\n=== 4b. kind=subagent 过滤是回归锁（防误判 75% 复发�
 // ---------------------------------------------------------------------------
 console.log('\n=== 5. 页面侧：waiting 必须有样式且会被置顶 ===');
 const pageSrc = fs.readFileSync(new URL('./lib/page-script.mjs', import.meta.url), 'utf8');
-check('CSS 有 waiting 竖条', pageSrc.includes('[data-mmx-bucket="waiting"]{'));
-check('CSS 有 waiting 行底色', pageSrc.includes('[data-mmx-bucket="waiting"]){') && /waiting"\]\)\{/.test(pageSrc));
-check('CSS 有 waiting 标题色（走主题变量）', pageSrc.includes('var(--yellow_700,#a16207)'));
-check('waiting 行底色与 running 同 alpha(0.10)', pageSrc.includes('rgba(234,179,8,.10)'));
-check('running 仍是绿底且未被改动', pageSrc.includes('rgba(34,197,94,.10)'));
+check('waiting 竖条覆盖运行色', /\[data-mmx-bucket="waiting"\]\{\s*background:var\(--mmx-wait\)/.test(pageSrc));
+check('paused 使用独立状态色', /\[data-mmx-bucket="paused"\]\{\s*background:var\(--mmx-paused\)/.test(pageSrc));
+for (const [bucket, key] of [['running', 'run'], ['waiting', 'wait']]) {
+  const row = pageSrc.split('}').find(rule => rule.includes('[data-session-id]')
+    && rule.includes('[data-mmx-bucket="' + bucket + '"])') && rule.includes(':not(:has('));
+  check(bucket + ' 未选中行有主题底色与标题色', row?.includes('background-color:var(--mmx-' + key + '-bg)')
+    && row.includes('--mmx-title:var(--mmx-' + key + '-text)')
+    && pageSrc.includes('--mmx-' + key + '-bg:') && pageSrc.includes('--mmx-' + key + '-text:'));
+}
+check('会话标题使用行状态色', pageSrc.includes('span.flex-1.truncate{color:var(--mmx-title'));
 check('置顶同时认 running 与 waiting',
   pageSrc.includes('data-mmx-bucket="running"]\'') && pageSrc.includes('data-mmx-bucket="waiting"]\''));
 check('置顶分组为 running 优先', pageSrc.includes('runW.concat(waitW)'));
 check('stats 统计 waiting', pageSrc.includes('waitingOnScreen'));
 check('汇总条传入 waiting 数', pageSrc.includes('updateSummary(stats.runningOnScreen, stats.waitingOnScreen)'));
 check('汇总条有 waiting 段', pageSrc.includes('data-mmx-wait'));
-// Guard: paused and waiting must not be the same hue family by accident.
-check('paused 仍用 orange_400', pageSrc.includes('var(--orange_400,#f59e0b)'));
-check('waiting 未复用 orange（避免撞色）', !pageSrc.includes('[data-mmx-bucket="waiting"]{ background:var(--orange_400'));
+const palette = new Map(Array.from(pageSrc.matchAll(/--mmx-([a-z]+):\s*light-dark\((#[\da-f]{6}),\s*(#[\da-f]{6})\)/gi),
+  ([, key, light, dark]) => [key, [light.toLowerCase(), dark.toLowerCase()]]));
+for (const [i, theme] of ['浅色', '暗色'].entries()) {
+  const colors = ['run', 'wait', 'paused', 'error', 'done'].map(key => palette.get(key)?.[i]);
+  check(theme + '主题五种状态色均存在且互异', colors.every(Boolean) && new Set(colors).size === colors.length);
+}
 
 // ---------------------------------------------------------------------------
 console.log('\n=== 6. 注入表达式语法合法 ===');

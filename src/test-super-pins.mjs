@@ -1,20 +1,40 @@
 // Offline behaviour test of the full shipped bootstrap, including its observers.
 import assert from 'node:assert/strict';
 import { buildBootstrapExpression } from './lib/page-script.mjs';
-import { makeDom } from './testlib/fake-dom.mjs';
+import { attachFiber, fiber, makeDom } from './testlib/fake-dom.mjs';
 
 const { document, root, el, observers } = makeDom();
 const frames = [], opened = [], storage = new Map();
 const key = 'mmxStatusSuperPinsV1';
+let pinWrites = 0;
+const windowEvents = el('div');
+// Fake DOM separates document capture from node bubbling.
+class MouseEvent {
+  constructor(type, init) { Object.assign(this, init, { type, isTrusted: false }); }
+  preventDefault = function () { if (this.cancelable) this.defaultPrevented = true; };
+  stopPropagation = function () { this.cancelBubble = true; };
+  stopImmediatePropagation = this.stopPropagation;
+}
+function dispatchMouse(event) {
+  event.target = this;
+  if (this.isConnected) event = document.dispatch(event.type, event);
+  if (!event.cancelBubble) event = this.dispatch(event.type, event);
+  return !event.defaultPrevented;
+}
 const window = {
+  MouseEvent,
   localStorage: {
     getItem: k => storage.get(k) ?? null,
-    setItem: (k, v) => storage.set(k, String(v)),
+    setItem(k, v) {
+      if (k === key) pinWrites++;
+      storage.set(k, String(v));
+    },
     removeItem: k => storage.delete(k),
   },
   requestAnimationFrame: fn => frames.push(fn), cancelAnimationFrame() {},
   setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
-  addEventListener() {}, removeEventListener() {},
+  addEventListener: windowEvents.addEventListener.bind(windowEvents),
+  removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
 };
 const globals = { window, document, ...window, MutationObserver: observers.MutationObserver,
   getComputedStyle: () => ({ position: 'relative' }), CSS: { escape: String } };
@@ -31,6 +51,7 @@ function inject() {
   assert.equal(run(...Object.values(globals)).ok, true);
   settle();
 }
+const menus = [];
 function row(id) {
   // logs/superpin-layout/layout.json:6-8, without any pre-existing lock control.
   const box = (cls, ...children) => el('div', { class: cls }, children);
@@ -48,6 +69,8 @@ function row(id) {
   }
   const node = box('', box('relative group rounded-lg', main, strip));
   node.setAttribute('data-session-id', id);
+  main.dispatchEvent = node.dispatchEvent = dispatchMouse;
+  main.addEventListener('contextmenu', event => menus.push(event));
   main.addEventListener('click', () => opened.push(main));
   return node;
 }
@@ -65,6 +88,66 @@ const star = (parent, id) => {
   settle();
   assert.equal(opened.length, 0, 'star click opened a session');
 };
+// Give only the simulated panel distinct row bounds. Drop just past the
+// target midpoint when moving down, just before it when moving up.
+function drag(from, to, mode = 'drop') {
+  const rows = panel().querySelectorAll('[data-mmx-super-id]');
+  const rect = (top, height) => ({ top, bottom: top + height, left: 0, right: 200, width: 200, height });
+  panel().getBoundingClientRect = () => rect(0, 30 + rows.length * 30);
+  rows.forEach((row, i) => { row.getBoundingClientRect = () => rect(30 + i * 30, 30); });
+  const button = rows[from].querySelectorAll('button')[mode === 'star' ? 1 : 0];
+  let captured;
+  button.setPointerCapture = id => { captured = id; };
+  button.releasePointerCapture = id => { if (captured === id) captured = undefined; };
+  const start = 45 + from * 30;
+  const end = mode === 'tap' ? start + 2 : 45 + to * 30 + (to < from ? -8 : 8);
+  const send = (type, clientY, clientX = 50) => button.dispatch(type, {
+    isTrusted: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0,
+    buttons: type === 'pointerdown' || type === 'pointermove' ? 1 : 0,
+    currentTarget: button, clientX, clientY, detail: type === 'click' ? 1 : 0,
+  });
+  const host = [...list.children];
+  const writes = pinWrites;
+  // Pointer capture keeps event.target on the source. The visible element
+  // under the cursor can change after the last move, even at the same point.
+  const x = mode !== 'tap' && to % 2 ? 185 : 50;
+  let releasing = false;
+  document.elementFromPoint = (clientX, clientY) => {
+    if (releasing && mode === 'clipped') return list.querySelector('button');
+    if (releasing && mode === 'empty') return null;
+    if (clientX < 0 || clientX >= 200) return null;
+    const row = rows[Math.floor(clientY / 30) - 1];
+    return row?.querySelectorAll('button')[clientX >= 170 ? 1 : 0] ?? null;
+  };
+  try {
+    send('pointerdown', start, mode === 'star' ? 185 : 50);
+    assert.equal(captured, mode === 'star' ? undefined : 1);
+    send('pointermove', end, x);
+    if (mode === 'clipped' || mode === 'empty') {
+      assert.ok(rows[to].hasAttribute('data-mmx-drop'), 'target initially visible');
+    }
+    if (mode === 'escape') windowEvents.dispatch('keydown', { key: 'Escape' });
+    if (mode === 'blur') windowEvents.dispatch('blur');
+    if (mode === 'dispose') {
+      window.__mmxStatus.dispose();
+      assert.equal(captured, undefined);
+    }
+    releasing = true;
+    if (mode === 'pointercancel' || mode === 'lostpointercapture') send(mode, end, x);
+    else {
+      send('pointerup', end, mode === 'outside' ? 250 : x);
+      if (mode !== 'star') send('click', end, x);
+    }
+  } finally {
+    delete document.elementFromPoint;
+  }
+  if (mode !== 'drop' || from === to) assert.equal(pinWrites, writes, 'unexpected save for ' + mode);
+  assert.equal(captured, undefined);
+  assert.equal(document.querySelector('[data-mmx-dragging],[data-mmx-drop]'), null);
+  settle();
+  assert.ok(host.length === list.children.length && host.every((row, i) => list.children[i] === row), 'host changed');
+  assert.equal(opened.length, mode === 'tap' ? 1 : 0, 'unexpected open count for ' + mode);
+}
 let { list, section } = mount(['a', 'b', 'c']);
 function check(ids) {
   assert.equal(document.querySelectorAll('#mmx-super-pins').length, 1);
@@ -83,6 +166,88 @@ function check(ids) {
     const stars = document.querySelectorAll('[data-mmx-super-toggle="' + id + '"]');
     assert.equal(stars.length, 1, 'one star globally for ' + id);
     assert.ok(host.contains(stars[0]) && !stars[0].disabled, 'misplaced or disabled star for ' + id);
+  }
+}
+function unpinFromMenu(id, fromSuper, via = 'menu') {
+  function send(target, type, trusted = true) {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true,
+      button: type === 'contextmenu' ? 2 : 0, key: type === 'keydown' ? 'Enter' : undefined });
+    event.isTrusted = trusted;
+    return dispatchMouse.call(target, event);
+  }
+  const source = list.querySelector('[data-session-id="' + id + '"]');
+  const main = source.querySelector('[data-shortcut-session-target]');
+  const action = { label: '取消置顶', onClick: () => source.remove() };
+  const owner = fiber({ props: { menu: [action] } });
+  attachFiber(main, fiber({ tag: 5, name: 'button', parent: owner }));
+  function mountMenu() {
+    const label = el('div', { class: 'matrix-menu-item' }, [el('span', { text: action.label })]);
+    const item = el('li', { class: 'ant-dropdown-menu-item', role: 'menuitem' }, [label]);
+    const menu = el('ul', { class: 'ant-dropdown-menu' }, [item]);
+    attachFiber(menu, fiber({ tag: 5, name: 'ul', parent: owner }));
+    item.addEventListener('click', () => action.onClick());
+    item.addEventListener('keydown', ev => { if (ev.key === 'Enter') action.onClick(); });
+    root.appendChild(menu);
+    settle();
+    return menu;
+  }
+  if (fromSuper) contextMenu(id, 'title');
+  else {
+    send(main, 'contextmenu');
+    assert.equal(menus.pop()?.target, main);
+  }
+  let menu = mountMenu();
+  if (via === 'remount') {
+    assert.match(menu.textContent, /取消超级置顶/, 'first popup before host remount');
+    menu.remove();
+    menu = mountMenu(); // Same owner and host action, fresh portal and menu items.
+    window.__mmxStatus.refresh({});
+    settle();
+  }
+  const text = fromSuper ? '取消超级置顶' : '取消置顶';
+  const cancel = menu.querySelectorAll('.ant-dropdown-menu-item').find(n => n.textContent.includes(text));
+  assert.ok(cancel, via + ' expected ' + text + ', got ' + menu.textContent);
+  const target = cancel.querySelector('.matrix-menu-item') || cancel;
+  if (fromSuper) {
+    const saved = storage.get(key);
+    assert.equal(send(target, 'click', false), false, 'block synthetic unpin');
+    settle();
+    assert.ok(source.isConnected);
+    assert.equal(storage.get(key), saved);
+    check(JSON.parse(saved));
+    assert.equal(send(target, via === 'enter' ? 'keydown' : 'click'), false, 'intercept host unpin');
+  } else send(target, 'click');
+  menu.remove();
+  settle();
+}
+function contextMenu(id, part, trusted = true, forward = trusted) {
+  const item = panel().querySelector('[data-mmx-super-id="' + id + '"]');
+  const target = item.querySelectorAll('button').find(b => b.hasAttribute('data-mmx-super-toggle') === (part === 'star'));
+  const main = list.querySelector('[data-shortcut-session-target="' + id + '"]');
+  const saved = storage.get(key), writes = pinWrites, host = [];
+  const record = event => host.push(event);
+  list.addEventListener('contextmenu', record);
+  const init = { bubbles: true, cancelable: true, button: 2, buttons: 2,
+    clientX: part === 'star' ? 193 : 47, clientY: id === 'a' ? 81 : 117, screenX: 533, screenY: 254 };
+  const event = new MouseEvent('contextmenu', init);
+  event.isTrusted = trusted;
+  const chain = window.__mmxStatus.topmostDiag().chain;
+  dispatchMouse.call(target, event);
+  // Stale rows are mid-update. Let the existing host test finish the update.
+  if (forward || !trusted) settle();
+  list.removeEventListener('contextmenu', record);
+  assert.equal(opened.length, 0, 'contextmenu opened a session');
+  assert.equal(pinWrites, writes);
+  assert.equal(storage.get(key), saved);
+  if (forward || !trusted) check(JSON.parse(saved));
+  const label = id + ' ' + part + ' contextmenu';
+  assert.equal(window.__mmxStatus.topmostDiag().chain - chain, Number(forward), label + ' menu chains');
+  assert.equal(menus.length, Number(forward), label + ' on original button');
+  assert.equal(host.length, Number(forward), label + ' at host');
+  if (forward) {
+    const received = menus.pop();
+    assert.ok(received === host[0] && received.target === main, label + ' wrong session or event');
+    for (const [name, value] of Object.entries(init)) assert.equal(received[name], value, label + ' ' + name);
   }
 }
 function open(id, expected = list.querySelector('[data-session-id="' + id + '"]')) {
@@ -105,6 +270,21 @@ try {
     open(id);
   }
   assert.ok(storage.has(key));
+  contextMenu('a', 'title', false);
+  contextMenu('a', 'title');
+  contextMenu('a', 'star');
+  // The host closes the menu on Escape. Star activation keys stay local.
+  const hostKeys = [];
+  const recordKey = event => hostKeys.push(event.key);
+  root.addEventListener('keydown', recordKey);
+  document.activeElement = panel().querySelector('[data-mmx-super-toggle="a"]');
+  for (const key of ['Escape', 'Enter', ' ']) {
+    document.activeElement.dispatch('keydown', { key, bubbles: true, isTrusted: true });
+  }
+  delete document.activeElement;
+  root.removeEventListener('keydown', recordKey);
+  assert.deepEqual(hostKeys, ['Escape'], 'only Escape should reach the host from the focused star');
+  contextMenu('b', 'title');
   list.insertBefore(row('d'), list.firstElementChild);
   settle();
   check(order);
@@ -205,6 +385,7 @@ try {
   recycled.setAttribute('data-session-id', 'e');
   const main = recycled.querySelector('button[data-shortcut-session-target]');
   main.setAttribute('data-shortcut-session-target', 'e');
+  contextMenu('b', 'title', true, false);
   main.querySelector('span.flex-1.truncate').textContent = 'Session e';
   list.appendChild(row('b'));
   settle();
@@ -214,12 +395,67 @@ try {
   check(['c', 'b', 'a', 'e']);
   open('e');
   main.remove();
+  contextMenu('e', 'star', true, false);
   settle();
   open('e'); // only unrelated host actions remain
   recycled.remove();
   list.appendChild(row('e'));
   settle();
   open('e');
+  // Chain moves so every drag starts from the last persisted order.
+  const expected = ['c', 'b', 'a', 'e'];
+  for (const from of expected.keys()) for (const to of expected.keys()) {
+    const [moved] = expected.splice(from, 1);
+    expected.splice(to, 0, moved);
+    drag(from, to);
+    check(expected);
+    assert.deepEqual(JSON.parse(storage.get(key)), expected, 'saved order ' + from + ' -> ' + to);
+    list.appendChild(list.firstElementChild);
+    window.__mmxStatus.refresh({ [moved]: 'running' });
+    settle();
+    check(expected);
+    inject();
+    check(expected);
+  }
+  for (const mode of ['pointercancel', 'lostpointercapture', 'escape', 'blur', 'outside', 'dispose', 'star', 'tap', 'clipped', 'empty']) {
+    drag(0, 3, mode);
+    if (mode === 'dispose') inject();
+    if (mode === 'tap') assert.equal(opened.pop().getAttribute('data-shortcut-session-target'), expected[0]);
+    check(expected);
+    assert.deepEqual(JSON.parse(storage.get(key)), expected);
+  }
+  const save = window.localStorage.setItem;
+  window.localStorage.setItem = () => { throw new Error('storage full'); };
+  drag(0, 3);
+  assert.match(panel().textContent, /未能保存|无法保存|保存失败/);
+  assert.deepEqual(JSON.parse(storage.get(key)), expected);
+  window.localStorage.setItem = save;
+
+  window.MutationObserver = observers.MutationObserver;
+  list.appendChild(row('d'));
+  storage.set(key, JSON.stringify(['e', 'a', 'b']));
+  inject();
+  unpinFromMenu('d', false);
+  assert.equal(list.querySelector('[data-session-id="d"]'), null, 'ordinary unpin reaches host');
+  const original = [...list.children];
+  for (const via of ['star', 'menu', 'enter', 'remount']) {
+    check(['e', 'a', 'b']);
+    if (via === 'star') star(panel(), 'a');
+    else unpinFromMenu('a', true, via);
+    for (const refresh of [false, true]) {
+      if (refresh) inject();
+      assert.ok(original.length === list.children.length && original.every((n, i) => list.children[i] === n),
+        via + ' must preserve original pinned rows and order');
+      check(['e', 'b']);
+      assert.equal(list.querySelector('[data-mmx-super-toggle="a"]').getAttribute('aria-pressed'), 'false');
+      assert.deepEqual(JSON.parse(storage.get(key)), ['e', 'b']);
+    }
+    if (via !== 'remount') {
+      star(list, 'a');
+      drag(2, 1);
+    }
+  }
+
   for (const raw of ['{', '{}', '[null, 3, " ", ""]']) {
     storage.set(key, raw);
     inject();
@@ -244,4 +480,4 @@ try {
 settle();
 assert.equal(document.querySelectorAll('#mmx-super-pins,[data-mmx-super-id],[data-mmx-super-toggle],[data-mmx-super-source]').length, 0);
 assert.equal(observers.live(), 0);
-console.log('Super pins OK (24 host orders × 16 running sets, remount, reinjection, removal, recycling, disposal)');
+console.log('Super pins OK (16 drag pairs, hit testing, cancellation, 24 host orders × 16 running sets, remount, reinjection, removal, recycling, disposal)');

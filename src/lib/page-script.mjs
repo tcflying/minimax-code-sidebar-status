@@ -46,7 +46,7 @@ function __mmxStatusMain(cfg) {
   // A13: 最后一次【服务器】刷新进入本页面的时刻。
   //
   // daemon 每 intervalMs 调一次 a.refresh()。它掉线时页面什么都不会变，而"没变"
-  // 恰恰是最有欺骗性的那种状态：点还是绿的、数字还是对的，只是它们已经过期了。
+  // 恰恰是最有欺骗性的那种状态：点还是青绿的、数字还是对的，只是它们已经过期了。
   // 所以这一趟要有一个能被问出来的时间戳。
   //
   // 初始化取 daemon 随 cfg 送来的 sentAt，没有【可用的】就退回注入那一刻的页面
@@ -63,6 +63,27 @@ function __mmxStatusMain(cfg) {
     // The selected button carries the bare class, without its hover variant.
     var selectedButton = 'button.bg-bg_interaction_tertiary_hover'
       + ':not([class*="hover:bg-bg_interaction_tertiary_hover"])';
+    // Only solid hex overrides have a known backdrop. Pick the higher WCAG contrast once.
+    function activeInk(bg) {
+      var hex = String(bg).trim();
+      if (!/^#(?:[a-f0-9]{3}|[a-f0-9]{6})$/i.test(hex)) return null;
+      if (hex.length === 4) hex = hex.replace(/[a-f0-9]/gi, '$&$&');
+      var rgb = hex.slice(1).match(/../g).map(function (pair) {
+        var c = parseInt(pair, 16) / 255;
+        return c <= .04045 ? c / 12.92 : Math.pow((c + .055) / 1.055, 2.4);
+      });
+      return .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2] > Math.sqrt(.0525) - .05 ? '#000' : '#fff';
+    }
+    var activeText = activeInk(cfg.activeBg), hoverText = activeInk(cfg.activeBgHover);
+    function activeColors(pseudo, ink) {
+      if (!activeText && !hoverText) return '';
+      var normal = '[data-session-id] ' + selectedButton + pseudo;
+      var pinned = '#mmx-super-pins .mmx-super-active' + pseudo;
+      var text = ink || 'var(--mmx-ink)';
+      return normal + ',' + pinned + '{--mmx-title:' + text + ';color:' + text + '}'
+        + normal + ' ~ [data-mmx-super-toggle],' + pinned + ' [data-mmx-super-toggle]'
+        + '{color:' + (ink || 'light-dark(#4676b6,#94bdf5)') + '}';
+    }
     style = document.createElement('style');
     style.id = cfg.styleId;
     style.textContent = [
@@ -104,139 +125,55 @@ function __mmxStatusMain(cfg) {
       // 汇总条那一条 pointer-events:none 也是刻意的（压在置顶区头上会挡住点击）。
       '  pointer-events:none;',
       '}',
-      '[' + MARK + '][data-mmx-bucket="paused"]{ background:var(--orange_400,#f59e0b); }',
-      '[' + MARK + '][data-mmx-bucket="error"]{ background:var(--red_400,#ef4444); width:8px;height:8px; }',
-      '[' + MARK + '][data-mmx-bucket="done"]{ background:var(--gray_400,#9ca3af); }',
+      '[' + MARK + '][data-mmx-bucket="paused"]{ background:var(--mmx-paused); }',
+      '[' + MARK + '][data-mmx-bucket="error"]{ background:var(--mmx-error); width:8px;height:8px; }',
+      '[' + MARK + '][data-mmx-bucket="done"]{ background:var(--mmx-done); }',
 
-      // ---- RUNNING: a different SHAPE, not just a different colour --------
-      // A full-height glowing bar on the row's left edge. Shape difference is
-      // what makes it separable in a 500-row list; colour alone is not, because
-      // the neighbouring rows are already full of saturated yellow stars.
-      '[' + MARK + '][data-mmx-bucket="running"]{',
+      // One gently pulsing bar per live row. Leave the selected button's blue edge visible.
+      '[' + MARK + '][data-mmx-bucket="running"],[' + MARK + '][data-mmx-bucket="waiting"]{',
       '  width:4px;height:calc(100% - 6px);',
       '  top:3px;transform:none;',
       '  border-radius:9999px;',
-      '  background:linear-gradient(180deg,#4ade80,#16a34a);',
-      '  box-shadow:0 0 6px 1px rgba(34,197,94,.75);',
-      '  animation:__mmxBar 1.6s ease-in-out infinite;',
-      // The selected-row rule paints its own 3px inset blue bar on the button.
-      // When the selected row is ALSO running, that blue covers the green bar
-      // and hides the one signal the user most needs. Lift the green above it.
-      '  z-index:3;',
-      '}',
-      '[' + MARK + '][data-mmx-bucket="running"]::after{',
-      '  content:"";position:absolute;inset:-2px -1px;border-radius:9999px;',
-      '  background:inherit;opacity:.30;',
+      '  background:var(--mmx-run);z-index:3;',
       '  animation:__mmxBar 1.6s ease-in-out infinite;',
       '}',
-      '@keyframes __mmxBar{0%,100%{opacity:.55}50%{opacity:1}}',
+      '[' + MARK + '][data-mmx-bucket="waiting"]{background:var(--mmx-wait);animation-duration:2.2s}',
+      '@keyframes __mmxBar{0%,100%{opacity:.78}50%{opacity:1}}',
 
-      // ---- RUNNING row: tinted background + tinted title ------------------
-      // Second, independent signal: it survives when the bar is scrolled to the
-      // edge, and it is readable when the sidebar is collapsed to titles only.
-      // Only :has() targets the row itself. A sibling selector such as
-      // [MARK][running] ~ * would tint every later sibling in the same
-      // container and light up unrelated rows.
-      // Keep the running tint from showing through the selected background.
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"])'
-        + ':not(:has(' + selectedButton + ')){',
-      '  background-color:rgba(34,197,94,.10);',
+      // Target the title itself so host wrappers, locks and stars keep their own colours.
+      '[data-session-id]:not(:has(' + selectedButton + ')):has(> [' + MARK + '][data-mmx-bucket="running"]){',
+      '  background-color:var(--mmx-run-bg);--mmx-title:var(--mmx-run-text);',
       '}',
-      // The row is a wrapper; the tappable element is a BUTTON nested inside
-      // .mavis-dropdown, i.e. a DESCENDANT, not a direct child. A
-      // "> ... button" or a shallow match leaves the title colour untouched,
-      // which is exactly what the live measurement showed before this fix.
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button:not(' + selectedButton + '),' +
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button:not(' + selectedButton + ') *{',
-      '  color:#15803d !important;',
+      '[data-session-id]:not(:has(' + selectedButton + ')):has(> [' + MARK + '][data-mmx-bucket="waiting"]){',
+      '  background-color:var(--mmx-wait-bg);--mmx-title:var(--mmx-wait-text);',
       '}',
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]) button:hover{',
-      '  background-color:rgba(34,197,94,.16);',
-      '}',
+      '[data-session-id] button span.flex-1.truncate{color:var(--mmx-title,var(--mmx-ink))!important}',
 
-      // ---- WAITING: the turn is over, but something it owns is still going -
-      // Same bar geometry as running, so the eye reads it as the same kind of
-      // important; different hue, so it is never confused with the paused
-      // bucket. (NB: no backticks anywhere in this comment -- this block lives
-      // inside a String.raw template, and one stray backtick ends it. That is
-      // not a style preference, it is a syntax error.)
-      //
-      // The hue choice is forced: the paused bucket is var(--orange_400,
-      // #f59e0b), an amber. A naive yellow (#facc15 / #eab308) sits right next
-      // to it. So the gradient runs yellow-300 -> yellow-500 while the row tint
-      // and the glow use the yellow-500 hue (rgb(234,179,8)) at the SAME
-      // 10%/16% alpha as running green, keeping the two equally weighted.
-      //
-      // Theme awareness: the title colour goes through var(--yellow_700,...)
-      // the same way the other dots go through var(--orange_400,...), so it
-      // follows the app's own palette instead of hardcoding for one theme. The
-      // tints are semi-transparent, so they composite on both backgrounds.
-      '[' + MARK + '][data-mmx-bucket="waiting"]{',
-      '  width:4px;height:calc(100% - 6px);',
-      '  top:3px;transform:none;',
-      '  border-radius:9999px;',
-      '  background:linear-gradient(180deg,#fde047,#eab308);',
-      '  box-shadow:0 0 6px 1px rgba(234,179,8,.70);',
-      // Slower than running on purpose: this row is not doing anything itself,
-      // it is only holding a placeholder while a child works. It should read
-      // as a steady beacon, not as urgent as a row that is actively working.
-      '  animation:__mmxBar 2.2s ease-in-out infinite;',
-      '  z-index:3;',
-      '}',
-      '[' + MARK + '][data-mmx-bucket="waiting"]::after{',
-      '  content:"";position:absolute;inset:-2px -1px;border-radius:9999px;',
-      '  background:inherit;opacity:.30;',
-      '  animation:__mmxBar 2.2s ease-in-out infinite;',
-      '}',
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="waiting"]){',
-      '  background-color:rgba(234,179,8,.10);',
-      '}',
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="waiting"]) button,' +
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="waiting"]) button *{',
-      '  color:var(--yellow_700,#a16207);',
-      '}',
-      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="waiting"]) button:hover{',
-      '  background-color:rgba(234,179,8,.16);',
-      '}',
-
-      // ---- running summary bar (count, without reordering anything) -------
-      // Reordering the sidebar was evaluated and REJECTED: the list container
-      // is display:block (not flex/grid) and every row is wrapped in its own
-      // single-child div, so the CSS order property cannot reach it, and moving
-      // nodes fights React over a virtualised, grid-animated tree. A count gives
-      // the same "how much is running" answer without touching list order.
+      // ---- running summary and pinned-list control ----
       '#' + SUMMARY_ID + '{',
       '  display:flex;align-items:center;gap:7px;',
       '  height:23px;margin:0 0 3px 6px;padding:0 9px;',
       '  border-radius:7px;',
-      '  background:rgba(34,197,94,.16);',
-      '  box-shadow:inset 0 0 0 1px rgba(34,197,94,.45);',
-      '  color:#15803d;font-size:11px;font-weight:600;',
+      '  background:var(--mmx-run-bg);',
+      '  box-shadow:inset 0 0 0 1px rgba(20,155,142,.19);',
+      '  color:var(--mmx-run-text);font-size:11px;font-weight:600;line-height:15px;',
       '  pointer-events:none;white-space:nowrap;',
       '}',
       '#' + SUMMARY_ID + '[data-mmx-empty="1"]{ display:none; }',
-      // A blinking vertical bar reads as "live" far faster than a dot that
-      // just pulses in size: step-end gives a hard on/off edge the eye locks
-      // onto, while a smooth fade just looks like a slow pulse that blends
-      // into the row noise.
       '#' + SUMMARY_ID + ' i{',
       '  width:3px;height:13px;border-radius:2px;flex:none;',
-      '  background:linear-gradient(#4ade80,#16a34a);',
-      '  box-shadow:0 0 5px rgba(34,197,94,.7);',
-      '  animation:__mmxBlink 1.2s step-end infinite;',
+      '  background:var(--mmx-run);animation:__mmxBlink 1.2s ease-in-out infinite;',
       '}',
-      '@keyframes __mmxBlink{ 0%,55%{opacity:1} 56%,100%{opacity:.2} }',
+      '@keyframes __mmxBlink{0%,100%{opacity:1}50%{opacity:.72}}',
       '#' + SUMMARY_ID + ' b{ font-weight:700; }',
-      // The waiting counter is a second segment in the same bar. It is tinted
-      // with the same yellow as the row itself so the number, the row and the
-      // bar all read as one signal. It keeps the bar's own font metrics and
-      // only changes colour, so nothing shifts when the counts change.
       '#' + SUMMARY_ID + ' [data-mmx-wait]{',
       '  display:inline-flex;align-items:center;gap:4px;',
       '  margin-left:9px;padding-left:9px;',
-      '  border-left:1px solid rgba(234,179,8,.45);',
-      '  color:var(--yellow_700,#a16207);',
+      '  border-left:1px solid rgba(202,135,22,.32);',
+      '  color:var(--mmx-wait-text);',
       '}',
+      '[data-mmx-pinned-collapse]{background:var(--mmx-mist);color:var(--mmx-heading);box-shadow:inset 0 0 0 1px var(--mmx-edge)}',
+      '[data-mmx-pinned-collapse]:hover{background:var(--mmx-active-bg)}',
 
       // ---- selected (active) session row background override ----
       '[data-session-id] ' + selectedButton + '{',
@@ -246,27 +183,51 @@ function __mmxStatusMain(cfg) {
       '[data-session-id] ' + selectedButton + ':hover{',
       '  background-color: var(--mmx-active-bg-hover) !important;',
       '}',
-      '#mmx-super-pins{margin:2px 0 6px;border-radius:10px;background:rgba(234,179,8,.13);padding:2px 0;min-width:0;font:inherit;color:inherit}',
+      '#mmx-super-pins{margin:2px 0 6px;border-radius:10px;background:var(--mmx-mist);box-shadow:inset 0 0 0 1px var(--mmx-edge);padding:2px 0;min-width:0;font:inherit;color:var(--mmx-ink)}',
       '#mmx-super-pins>div{display:flex;align-items:center;height:30px;border-radius:8px;min-width:0}',
-      '#mmx-super-pins>div:first-child{padding:0 10px;font-size:13px;font-weight:600;gap:10px;white-space:nowrap}',
+      '#mmx-super-pins>div:first-child{color:var(--mmx-heading);padding:0 10px;font-size:13px;font-weight:600;gap:10px;white-space:nowrap}',
       '#mmx-super-pins>div:first-child span{font-size:12px;font-weight:400;opacity:.72;overflow:hidden;text-overflow:ellipsis}',
       '#mmx-super-pins:has([data-mmx-super-id])>div:first-child span:not(.mmx-super-warning){display:none}',
-      '#mmx-super-pins>div:first-child .mmx-super-warning{color:var(--red_400,#dc4949);opacity:1}',
+      '#mmx-super-pins>div:first-child .mmx-super-warning{color:light-dark(#b52e42,#ffa1ac);opacity:1}',
       '[data-pinned-section] [data-session-id][data-mmx-super-source]{display:none!important}',
       '#mmx-super-pins button,[data-mmx-super-toggle]{font:inherit;color:inherit;cursor:pointer;border:0;background:none;border-radius:7px;height:30px}',
       '[data-mmx-super-id]>button:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;padding:0 8px 0 14px}',
-      '[data-mmx-super-id]:hover,[data-mmx-super-id]:focus-within,[data-mmx-super-toggle]:hover{background-color:rgba(202,138,4,.14)}',
-      '#mmx-super-pins .mmx-super-active{background:var(--mmx-active-bg);box-shadow:inset 3px 0 var(--mmx-active-bar)}',
+      '#mmx-super-pins [data-mmx-super-id]>button:first-child{cursor:grab;user-select:none}',
+      '#mmx-super-pins[data-mmx-dragging],#mmx-super-pins[data-mmx-dragging] button{cursor:grabbing}',
+      '[data-mmx-drop]{position:relative}',
+      '[data-mmx-drop]::after{content:"";position:absolute;left:5px;right:5px;height:2px;border-radius:2px;background:light-dark(#1766df,#82bcff);pointer-events:none}',
+      '[data-mmx-drop="before"]::after{top:0}',
+      '[data-mmx-drop="after"]::after{bottom:0}',
+      '#mmx-super-pins .mmx-super-running{background:var(--mmx-run-bg);color:var(--mmx-run-text)}',
+      '#mmx-super-pins .mmx-super-waiting{background:var(--mmx-wait-bg);color:var(--mmx-wait-text)}',
+      '#mmx-super-pins [data-mmx-super-id]:hover,[data-mmx-super-toggle]:hover,[data-session-id] button:has(span.flex-1.truncate):hover{background-color:var(--mmx-hover)}',
+      '#mmx-super-pins button:focus-visible,[data-mmx-super-toggle]:focus-visible,[data-mmx-pinned-collapse]:focus-visible,[data-session-id] button:has(span.flex-1.truncate):focus-visible{outline:2px solid var(--mmx-active-bar);outline-offset:-2px}',
+      '#mmx-super-pins .mmx-super-active{background:var(--mmx-active-bg);box-shadow:inset 3px 0 var(--mmx-active-bar);color:var(--mmx-ink)}',
+      '#mmx-super-pins .mmx-super-active:hover{background:var(--mmx-active-bg-hover)}',
       '[data-mmx-super-id]{position:relative}',
       '[data-mmx-super-id]::before{content:"";position:absolute;left:5px;height:6px;width:6px;border-radius:6px;background:var(--super-color,transparent);pointer-events:none}',
-      '.mmx-super-running{--super-color:#22c55e}.mmx-super-waiting{--super-color:#eab308}',
+      '.mmx-super-running{--super-color:var(--mmx-run)}.mmx-super-waiting{--super-color:var(--mmx-wait)}',
       '.mmx-super-running::before,.mmx-super-waiting::before{height:22px;width:4px}',
-      '.mmx-super-error{--super-color:#ef4444}.mmx-super-paused{--super-color:#f59e0b}.mmx-super-done{--super-color:#9ca3af}',
-      '[data-mmx-super-toggle],#mmx-super-pins [data-mmx-super-toggle]{display:grid;place-items:center;flex:none;width:28px;padding:0;color:light-dark(#946200,#f7c955)}',
+      '.mmx-super-error{--super-color:var(--mmx-error)}.mmx-super-paused{--super-color:var(--mmx-paused)}.mmx-super-done{--super-color:var(--mmx-done)}',
+      '[data-mmx-super-toggle],#mmx-super-pins [data-mmx-super-toggle]{display:grid;place-items:center;flex:none;width:28px;padding:0;color:light-dark(#4676b6,#94bdf5)}',
       '[data-pinned-section] [data-mmx-super-toggle]{position:absolute;left:7px;top:0;z-index:2;opacity:0;pointer-events:none}',
       '[data-pinned-section] :is(:hover,:focus-within)>[data-mmx-super-toggle]{opacity:1;pointer-events:auto}',
       '[data-pinned-section] :is(:hover,:focus-within):has(>[data-mmx-super-toggle])>button:not([data-mmx-super-toggle]){padding-left:36px}',
+      activeColors('', activeText),
+      activeColors(':hover', hoverText),
+      // Respect the host theme even when the OS prefers the opposite scheme.
+      'html.light :is([data-session-id],#mmx-super-pins,[data-mmx-super-toggle],[data-mmx-pinned-collapse],#' + SUMMARY_ID + '){color-scheme:light}',
+      'html.dark :is([data-session-id],#mmx-super-pins,[data-mmx-super-toggle],[data-mmx-pinned-collapse],#' + SUMMARY_ID + '){color-scheme:dark}',
       ':root{',
+      '  --mmx-mist:light-dark(#eef5ff,#1c2a40);--mmx-edge:light-dark(#d1e2fa,#344968);',
+      '  --mmx-heading:light-dark(#244f87,#b2d1ff);--mmx-ink:light-dark(#20334c,#e4edfa);',
+      '  --mmx-hover:rgba(75,142,232,.09);',
+      '  --mmx-run:light-dark(#10877e,#50c9bb);--mmx-run-text:light-dark(#086660,#8ce0d5);',
+      '  --mmx-run-bg:light-dark(rgba(15,159,143,.065),rgba(44,193,174,.10));',
+      '  --mmx-wait:light-dark(#b77709,#eeb44c);--mmx-wait-text:light-dark(#875300,#ffd183);',
+      '  --mmx-wait-bg:rgba(224,151,24,.09);',
+      '  --mmx-paused:light-dark(#8262bf,#b9a0f2);--mmx-error:light-dark(#d74255,#ff8290);',
+      '  --mmx-done:light-dark(#8494a9,#8799b2);',
       '  --mmx-active-bg: ' + cfg.activeBg + ';',
       '  --mmx-active-bg-hover: ' + cfg.activeBgHover + ';',
       '  --mmx-active-bar: ' + cfg.activeBar + ';',
@@ -417,11 +378,11 @@ function __mmxStatusMain(cfg) {
     // role="group" 不是装饰：一个没有 role 的裸 <div> 上的 aria-label 多数读屏
     // 直接忽略，写上去等于没写。group 只影响可及性树，不参与布局。
     bar.setAttribute('role', 'group');
-    bar.setAttribute('title', '状态点图例：绿=正在运行，黄=有子代理在运行，'
-      + '橙=本轮已中断或已取消，红=上一轮失败或存在错误，灰=上一轮已完成（需开启）。'
+    bar.setAttribute('title', '状态点图例：青绿=正在运行，琥珀=有子代理在运行，'
+      + '紫=本轮已中断或已取消，红=上一轮失败或存在错误，灰=上一轮已完成（需开启）。'
       + '数字按会话计，同一个会话在置顶区和列表里各出现一行也只计一次。');
-    bar.setAttribute('aria-label', '会话状态汇总。状态点图例：绿色正在运行，'
-      + '黄色有子代理在运行，橙色本轮已中断或已取消，红色上一轮失败或存在错误，'
+    bar.setAttribute('aria-label', '会话状态汇总。状态点图例：青绿色正在运行，'
+      + '琥珀色有子代理在运行，紫色本轮已中断或已取消，红色上一轮失败或存在错误，'
       + '灰色上一轮已完成。数字按会话去重，同一个会话出现两行也只计一次。');
     // No innerHTML: the selftest bans destructive DOM writes, and assigning
     // innerHTML to a node inside a React-owned tree is exactly the kind of
@@ -459,7 +420,7 @@ function __mmxStatusMain(cfg) {
     //
     // runningOnScreen ALREADY includes cloud rows. apply() increments it for
     // every running bucket regardless of which source produced it, because a
-    // cloud running row is painted with the exact same green bar and green
+    // cloud running row is painted with the exact same teal bar and teal
     // tint as a local one. So the bar keeps its two segments: the "running"
     // number is local + cloud, and the empty predicate below therefore hides
     // the bar only when local AND cloud are both zero. Passing a third
@@ -485,7 +446,7 @@ function __mmxStatusMain(cfg) {
   // A13: daemon 掉线的过期标注。
   //
   // daemon 每 intervalMs 调一次 refresh。它死了、或者 evaluateWithRetry 一直
-  // 失败时，页面【什么都不会变】：点还是绿的、数字还是对的，只是它们已经过期
+  // 失败时，页面【什么都不会变】：点还是青绿的、数字还是对的，只是它们已经过期
   // 了，用户分不出"这一分钟没有会话在跑"和"我已经三分钟没收到信号了"。
   //
   // 只【标注】，绝不删点、绝不改色、绝不撤回任何宿主 DOM：过期的点仍然是宿主
@@ -840,7 +801,7 @@ function __mmxStatusMain(cfg) {
   // Abort:3) and no paused and no waiting-on-a-child concept, so it maps
   // onto buckets the local side ALREADY has. It deliberately introduces no
   // new bucket:
-  //   session.start        -> running (green bar, same shape as local)
+  //   session.start        -> running (teal bar, same shape as local)
   //   session.error        -> error   (red)
   //   session.finish/abort -> removed from the Map, i.e. NO dot. Local does
   //     the same for aborted: it only paints paused under includeAborted
@@ -904,10 +865,10 @@ function __mmxStatusMain(cfg) {
     // session that means its session.start (old, sitting in the tail) runs
     // after its own session.finish (new, at the head) and writes the row back
     // as running. Real symptom: a cloud session that has already finished
-    // keeps a green running bar and stays counted in the summary bar's
+    // keeps a teal running bar and stays counted in the summary bar's
     // "运行中" total until roughly 198 later local events push the stale
     // start out of the 200-entry window. Same shape for start -> error: the
-    // stale start downgrades a red row back to green.
+    // stale start downgrades a red row back to teal.
     //
     // Reverse order makes the accumulator replay in real chronological order,
     // so last-writer-wins is the host's actual newest event.
@@ -1010,29 +971,126 @@ function __mmxStatusMain(cfg) {
     path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '1.7');
     path.setAttribute('stroke-linejoin', 'round'); path.setAttribute('fill', remove ? 'currentColor' : 'none');
     svg.appendChild(path); b.appendChild(svg);
-    b.addEventListener('pointerdown', superStop);
+    b.addEventListener('pointerdown', function (ev) {
+      ev.stopPropagation();
+      if (ev.isTrusted && !superDrag) superSkipClick = null;
+    });
     b.addEventListener('mousedown', superStop);
-    b.addEventListener('keydown', superStop);
+    b.addEventListener('keydown', function (ev) {
+      if (!remove || ev.key !== 'Escape') superStop(ev);
+    });
     b.addEventListener('click', function (ev) {
       ev.preventDefault(); ev.stopPropagation();
-      if (disposed || !ev.isTrusted || !b.isConnected) return;
+      if (disposed || !ev.isTrusted || !b.isConnected || skipSuperClick(ev)) return;
       var row = b.closest('[data-session-id]');
       if (!remove && (!row || bucketsOf(row) !== id || !row.closest('[data-pinned-section]'))) return;
-      var index = superIds.indexOf(id);
-      if (remove && index >= 0) {
-        superIds.splice(index, 1);
-        superTitles.delete(id);
-      } else if (!remove && index < 0) superIds.push(id);
-      else return;
-      superPending = null;
-      try {
-        localStorage.setItem(superKey, JSON.stringify(superIds));
-        superUnsaved = false;
-      } catch (e) { superUnsaved = true; }
-      syncSuperPins();
-      if (remove) enforceNoAutoExpand();
+      if (remove) return removeSuperPin(id);
+      if (superIds.indexOf(id) >= 0) return;
+      superIds.push(id);
+      saveSuperPins();
     });
     return b;
+  }
+
+  function removeSuperPin(id) {
+    var index = superIds.indexOf(id);
+    if (index < 0) return;
+    superIds.splice(index, 1);
+    superTitles.delete(id);
+    saveSuperPins();
+    enforceNoAutoExpand();
+  }
+
+  function saveSuperPins() {
+    cancelSuperDrag();
+    superPending = null;
+    try {
+      localStorage.setItem(superKey, JSON.stringify(superIds));
+      superUnsaved = false;
+    } catch (e) { superUnsaved = true; }
+    syncSuperPins();
+  }
+
+  // Capture keeps the release on the title even over a star. A fresh press
+  // always clears suppression, including when the browser omitted the click.
+  var superDrag = null, superSkipClick = null;
+  function skipSuperClick(ev) {
+    if (superSkipClick === null || ev.detail === 0 || (ev.pointerId != null && ev.pointerId !== superSkipClick)) return false;
+    superSkipClick = null;
+    ev.preventDefault();
+    return true;
+  }
+  function cancelSuperDrag() {
+    var d = superDrag;
+    if (!d) return;
+    superDrag = null;
+    superSkipClick = d.pointerId;
+    if (d.mark) d.mark.removeAttribute('data-mmx-drop');
+    superPanel.removeAttribute('data-mmx-dragging');
+    window.removeEventListener('keydown', superEscape, true);
+    window.removeEventListener('blur', cancelSuperDrag);
+    window.removeEventListener('visibilitychange', cancelSuperDrag, true);
+    window.removeEventListener('lostpointercapture', superCaptureLost, true);
+    window.removeEventListener('scroll', superDropSlot, true);
+    try { if (d.open.releasePointerCapture) d.open.releasePointerCapture(d.pointerId); } catch (e) {}
+  }
+  function superDragDetached(d, sec) {
+    return !d.open.isConnected || sec !== d.section || (sec && superPanel.nextSibling !== sec);
+  }
+  function superCaptureLost(ev) {
+    // A removed capture target delivers lostpointercapture to the document.
+    if (superDrag && ev.target === document && ev.pointerId === superDrag.pointerId) cancelSuperDrag();
+  }
+  function superEscape(ev) {
+    if (ev.key === 'Escape') cancelSuperDrag();
+  }
+  function superDropSlot() {
+    var d = superDrag;
+    if (!d || !d.moved) return -1;
+    // Pointer capture targets the title even outside the visible scroll area.
+    var hit = document.elementFromPoint(d.x, d.y);
+    var row = hit && hit.closest('[data-mmx-super-id]');
+    var slot = -1, mark = null, edge;
+    if (row && row.parentElement === superPanel) {
+      var id = row.getAttribute('data-mmx-super-id');
+      if (superItems.get(id) === row) {
+        var rect = row.getBoundingClientRect();
+        var after = d.y >= (rect.top + rect.bottom) / 2;
+        slot = superIds.indexOf(id) + (after ? 1 : 0);
+        mark = row;
+        edge = after ? 'after' : 'before';
+      }
+    }
+    if (d.mark && d.mark !== mark) d.mark.removeAttribute('data-mmx-drop');
+    d.mark = mark;
+    if (mark && mark.getAttribute('data-mmx-drop') !== edge) mark.setAttribute('data-mmx-drop', edge);
+    return slot;
+  }
+  function superPointer(ev) {
+    var d = superDrag;
+    if (!d || d.open !== ev.target || d.pointerId !== ev.pointerId || !ev.isTrusted) return;
+    ev.stopPropagation();
+    if (ev.type === 'pointercancel' || ev.type === 'lostpointercapture' || !d.open.isConnected ||
+        (ev.type === 'pointerup' && superDragDetached(d, document.querySelector('[data-pinned-section]')))) {
+      cancelSuperDrag();
+      return;
+    }
+    d.x = ev.clientX; d.y = ev.clientY;
+    if (!d.moved && Math.hypot(d.x - d.startX, d.y - d.startY) >= 5) {
+      d.moved = true;
+      superPanel.setAttribute('data-mmx-dragging', '');
+    }
+    var slot = superDropSlot();
+    if (ev.type !== 'pointerup') return;
+    cancelSuperDrag();
+    if (!d.moved) { superSkipClick = null; return; }
+    var from = superIds.indexOf(d.id);
+    if (slot < 0 || from < 0) return;
+    if (slot > from) slot--;
+    if (slot === from) return;
+    superIds.splice(from, 1);
+    superIds.splice(slot, 0, d.id);
+    saveSuperPins();
   }
 
   function superItem(id) {
@@ -1040,8 +1098,27 @@ function __mmxStatusMain(cfg) {
     item.setAttribute('data-mmx-super-id', id);
     var open = document.createElement('button');
     open.setAttribute('type', 'button');
+    open.addEventListener('pointerdown', function (ev) {
+      ev.stopPropagation();
+      if (!ev.isTrusted || disposed || ev.button !== 0 || superDrag) return;
+      superSkipClick = null;
+      if ((ev.pointerType && ev.pointerType !== 'mouse') || superIds.length < 2) return;
+      try { if (open.setPointerCapture) open.setPointerCapture(ev.pointerId); } catch (e) { return; }
+      superDrag = { open: open, id: id, pointerId: ev.pointerId, startX: ev.clientX, startY: ev.clientY,
+        section: document.querySelector('[data-pinned-section]') };
+      window.addEventListener('keydown', superEscape, true);
+      window.addEventListener('blur', cancelSuperDrag);
+      window.addEventListener('visibilitychange', cancelSuperDrag, true);
+      window.addEventListener('lostpointercapture', superCaptureLost, true);
+      window.addEventListener('scroll', superDropSlot, true);
+    });
+    open.addEventListener('mousedown', superStop);
+    ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (type) {
+      open.addEventListener(type, superPointer);
+    });
     open.addEventListener('click', function (ev) {
       ev.stopPropagation();
+      if (skipSuperClick(ev)) return;
       if (!disposed && ev.isTrusted && open.isConnected && superIds.indexOf(id) >= 0) superOpen(id, true);
     });
     item.appendChild(open);
@@ -1070,6 +1147,7 @@ function __mmxStatusMain(cfg) {
     // Stay only at the original insertion point, with a live matching source.
     if (superAnchor && (sec || !superAnchor.parent.isConnected)) superAnchor = null;
     var sidebar = sec ? sec.parentElement : superAnchor ? superAnchor.parent : superPanel && superPanel.parentElement;
+    if (superDrag && superDragDetached(superDrag, sec)) cancelSuperDrag();
     if (!sidebar || !sidebar.isConnected) {
       superTitles.clear(); superPending = null;
       return;
@@ -1115,6 +1193,7 @@ function __mmxStatusMain(cfg) {
       }
     }
     if (!sec && !sources.size) {
+      cancelSuperDrag();
       if (!superAnchor && superPanel.isConnected) {
         var slot = Array.prototype.indexOf.call(sidebar.childNodes, superPanel);
         superAnchor = { parent: sidebar, before: sidebar.childNodes[slot - 1], after: superPanel.nextSibling, slot: slot };
@@ -1143,6 +1222,7 @@ function __mmxStatusMain(cfg) {
       var open = item.firstElementChild;
       if (open.textContent !== label) open.textContent = label;
       var tip = source ? label : label + ' · 会话暂未加载，点击重试';
+      if (superIds.length > 1) tip += ' · 拖动排序';
       if (open.getAttribute('title') !== tip) open.setAttribute('title', tip);
       var selected = target && (target.classList.contains('bg-bg_interaction_tertiary_hover') || target.getAttribute('aria-selected') === 'true');
       var bucket = (cfg.status || {})[id] || cloudState.get(id);
@@ -1161,6 +1241,7 @@ function __mmxStatusMain(cfg) {
   }
 
   function disposeSuperPins() {
+    cancelSuperDrag();
     superHidden.forEach(function (row) { row.removeAttribute('data-mmx-super-source'); });
     superHidden.clear();
     superButtons.forEach(function (b) { b.remove(); });
@@ -1234,7 +1315,7 @@ function __mmxStatusMain(cfg) {
         else if (map[id] === undefined) stats.unknownIds++;
       }
       // The "done" bucket is opt-in: hundreds of grey dots drown the three
-      // states that actually matter (green running / yellow paused / red error).
+      // states that actually matter (teal running / violet paused / red error).
       if (bucket === 'done' && !cfg.showDone) bucket = undefined;
       // Same :scope > direct-child rule as ensureDot, and for the same reason:
       // this is the "does this row already own a dot" test that decides whether
@@ -1264,7 +1345,7 @@ function __mmxStatusMain(cfg) {
         stats.painted++;
       }
       // Cloud running is counted into the SAME running total as local
-      // running, because it is the same visual signal (green bar, green row
+      // running, because it is the same visual signal (teal bar, teal row
       // tint). Splitting them into two segments in the summary bar would
       // show the user two numbers for one state.
       //
@@ -1275,7 +1356,7 @@ function __mmxStatusMain(cfg) {
       // have both copies mounted. The dots above stay per row -- a row the user
       // can see must be painted -- and stats.rows stays a row count for the
       // same reason. This gate is deliberately NOT keyed on fromCloud: a cloud
-      // running row is the same green bar and must land in the same number.
+      // running row is the same teal bar and must land in the same number.
       if (!seenForSummary.has(id)) {
         seenForSummary.add(id);
         if (bucket === 'running') stats.runningOnScreen++;
@@ -1615,8 +1696,7 @@ function __mmxStatusMain(cfg) {
     btn.textContent = '收起置顶';
     btn.title = '停止 mmx-status 记住展开状态；当前已展开的列表由宿主在下一次重挂（切换本地/云端）时自行收起。';
     btn.style.cssText = 'display:flex;align-items:center;height:23px;margin:0 0 3px 6px;padding:0 9px;' +
-      'border:0;border-radius:7px;background:rgba(10,10,10,0.04);color:var(--text_default_secondary,' +
-      'rgba(10,10,10,0.55));font-size:11px;font-weight:600;cursor:pointer;';
+      'border:0;border-radius:7px;font-size:11px;font-weight:600;cursor:pointer;';
     btn.addEventListener('click', onPinnedCollapseClick);
     // Right behind the summary bar, i.e. in front of the pinned list and not
     // inside it.
@@ -3960,6 +4040,75 @@ function __mmxStatusMain(cfg) {
     return li;
   }
 
+  // Keep rc-menu's item, icon, focus and React handlers intact. Only the
+  // original label text and activation of this particular popup are borrowed.
+  var superMenu;
+  function clearSuperMenu() {
+    var m = superMenu;
+    if (!m) return;
+    superMenu = null;
+    document.removeEventListener('click', onSuperMenuAction, true);
+    document.removeEventListener('keydown', onSuperMenuAction, true);
+    if (m.label.textContent === m.text) m.label.textContent = m.original;
+  }
+
+  function superMenuSource(row, id, owner) {
+    return row.isConnected && row.getAttribute('data-mmx-super-source') === id &&
+      row.closest('[data-pinned-section]') && superIds.indexOf(id) >= 0 &&
+      superSource(id) === row && rowMenuFiber(row) === owner;
+  }
+
+  function bindSuperMenu(ul, row, id, owner) {
+    if (!superMenuSource(row, id, owner)) return;
+    var labels = ul.querySelectorAll('.matrix-menu-item');
+    for (var i = 0; i < labels.length; i++) {
+      var label = labels[i], item = label.closest('.ant-dropdown-menu-item');
+      if (!item || label.textContent.trim() !== '取消置顶') continue;
+      // Descend through wrappers without replacing any host elements.
+      while (label.childNodes.length) {
+        label = Array.from(label.childNodes).find(function (n) { return n.textContent && n.textContent.trim() === '取消置顶'; });
+        if (!label) return;
+      }
+      var original = label.textContent, text = original.replace('取消置顶', '取消超级置顶');
+      superMenu = { ul: ul, row: row, id: id, owner: owner, item: item, label: label, original: original, text: text };
+      label.textContent = text;
+      document.addEventListener('click', onSuperMenuAction, true);
+      document.addEventListener('keydown', onSuperMenuAction, true);
+      return;
+    }
+  }
+
+  // React may replace the whole portal, item or text before the next frame.
+  // Resolve the current popup before treating a click as an outside dismissal.
+  function refreshSuperMenu() {
+    var m = superMenu;
+    if (!m) return;
+    var ul = popupForMenu(m.owner);
+    if (ul === m.ul && ul.contains(m.item) && m.item.contains(m.label) && m.label.textContent === m.text) return m;
+    clearSuperMenu();
+    if (ul) bindSuperMenu(ul, m.row, m.id, m.owner);
+    return superMenu;
+  }
+
+  function onSuperMenuAction(ev) {
+    var m = refreshSuperMenu();
+    if (!m) return;
+    if (ev.isTrusted && (ev.key === 'Escape' || (ev.type === 'click' && !m.ul.contains(ev.target)))) {
+      clearSuperMenu();
+      return;
+    }
+    if (ev.type === 'keydown' && ev.key !== 'Enter' && ev.key !== ' ' && ev.key !== 'Spacebar') return;
+    if (!m.item.contains(ev.target)) return;
+    // Capture before React's delegated click and rc-menu's keyboard handler.
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (!ev.isTrusted || disposed || ev.repeat) return;
+    if (!superMenuSource(m.row, m.id, m.owner)) return;
+    clearSuperMenu();
+    closeHostMenu(m.owner);
+    removeSuperPin(m.id);
+  }
+
   function clearTopmostItems() {
     var items = document.querySelectorAll('li[' + TOPMOST_ATTR + ']');
     for (var i = 0; i < items.length; i++) items[i].remove();
@@ -3967,7 +4116,7 @@ function __mmxStatusMain(cfg) {
     topmostState.injected = 0;
   }
 
-  function tryInjectTopmost(row, sessionId) {
+  function tryInjectTopmost(row, sessionId, fromSuper) {
     var menuFiber = rowMenuFiber(row);
     if (!menuFiber) {
       topmostDiagRecord('nomenu');
@@ -3980,6 +4129,7 @@ function __mmxStatusMain(cfg) {
       return false;
     }
     var id = sessionId || row.getAttribute('data-session-id');
+    if (fromSuper && !superMenu) bindSuperMenu(ul, row, id, menuFiber);
     var cap = topLockBlocksTopmost(topmostCapability(row), id);
     topmostReason(cap.reason);
     var existing = ul.querySelector('li[' + TOPMOST_ATTR + ']');
@@ -4009,7 +4159,7 @@ function __mmxStatusMain(cfg) {
     if (i >= 0) topmostTimers.splice(i, 1);
   }
 
-  // Capture phase, observation only: no preventDefault, no stopPropagation, no
+  // Host rows: capture phase, observation only. No preventDefault, no stopPropagation, no
   // interception of the host's own right click handling. The host opens the
   // menu from the same event, so the popup does not exist yet while we are
   // still in the capture phase; the bounded watch below is what finds it, and
@@ -4037,15 +4187,29 @@ function __mmxStatusMain(cfg) {
   // it is not. It is a second, independent gate so that a bug in (1) cannot
   // turn into an item injected into a menu the user has already moved on from.
   function onContextMenu(ev) {
-    if (disposed) return;
+    // The forwarded event passes document capture again on its way to React.
+    if (disposed || (ev && ev === onContextMenu.forwarded)) return;
     // Any previous item goes first, whatever happened to its menu. Both entries:
     // the lock item carries its own attribute, so it needs its own sweep.
     clearTopmostItems();
     clearTopLockMenuItem();
     if (!ev || !ev.isTrusted) return;
+    clearSuperMenu();
     var t = ev.target;
     var row = t && t.closest ? t.closest('[data-session-id]') : null;
-    if (!row) return;
+    var main, forwarded;
+    if (!row) {
+      var item = t && t.closest && t.closest('[data-mmx-super-id]');
+      if (!item || !superPanel || item.parentElement !== superPanel) return;
+      var id = item.getAttribute('data-mmx-super-id');
+      if (superItems.get(id) !== item || superIds.indexOf(id) < 0) return;
+      row = superSource(id);
+      main = superTarget(row);
+      if (!main || superDrag) return;
+      forwarded = new MouseEvent('contextmenu', ev);
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
     // 上一条链还有排队 timer 就被接管 = 它被掐断了。这是"被掐断"的唯一真实
     // 证据，必须记在 topmostDiagStart 清空 attempts 之前。observation only.
     var hadPending = topmostTimers.length > 0;
@@ -4066,7 +4230,15 @@ function __mmxStatusMain(cfg) {
     // whatever the host put there in the meantime.
     var sessionId = row.getAttribute('data-session-id');
     topmostDiagStart(row, gen);
-    startTopmostWatch(row, sessionId, gen);
+    startTopmostWatch(row, sessionId, gen, !!forwarded);
+    if (forwarded) {
+      onContextMenu.forwarded = forwarded;
+      try { main.dispatchEvent(forwarded); }
+      finally { onContextMenu.forwarded = null; }
+      // A cached popup may reopen without a childList mutation.
+      if (topmostWatch && gen === topmostGeneration && row.isConnected && row.getAttribute('data-session-id') === sessionId &&
+          tryInjectTopmost(row, sessionId, true)) stopTopmostWatch(topmostWatch);
+    }
   }
 
   // 唯一的一个收工点。观察器、click 监听、排队 timer、模块槽位都在这里清，
@@ -4128,7 +4300,7 @@ function __mmxStatusMain(cfg) {
   // attempt 里【没有】w.stopped 这一道：定时器回调能被取消，能取消它的就是
   // stopTopmostWatch；那条"已经出队、clearTimeout 够不着"的回调靠的是代次。
   // 两道门各管一段，混在一起就等于把其中一道变成没人测的装饰。
-  function startTopmostWatch(row, sessionId, gen) {
+  function startTopmostWatch(row, sessionId, gen, fromSuper) {
     var w = { gen: gen, obs: null, timer: 0, tries: 0, nudges: 0, stopped: false, onDismiss: null, startedAt: Date.now() };
     topmostWatch = w;
     var arm = function (delay) {
@@ -4166,7 +4338,7 @@ function __mmxStatusMain(cfg) {
       if (row.getAttribute('data-session-id') !== sessionId) {
         topmostDiagRecord('retarget'); topmostReason('row-retargeted'); stopTopmostWatch(w); return;  // same node, new session
       }
-      if (tryInjectTopmost(row, sessionId)) { stopTopmostWatch(w); return; }
+      if (tryInjectTopmost(row, sessionId, fromSuper)) { stopTopmostWatch(w); return; }
       // The schedule is spent: report the same reason the old 3-try chain
       // reported, so the diagnostic vocabulary does not change with the budget.
       if (w.tries >= TOPMOST_RETRY_DELAYS.length) { topmostDiagCapped(); topmostReason('menu-not-found'); stopTopmostWatch(w); return; }
@@ -4206,6 +4378,7 @@ function __mmxStatusMain(cfg) {
     // 诊断快照先清，且必须排在下面的 early return 之前：那一退是关于菜单项
     // 可不可见的，与"快照行还在不在"无关，让它挡住清理会让快照永远挂着。
     topmostDiagReap();
+    refreshSuperMenu();
     if (!topmostNode) return;
     if (topmostNode.isConnected && elementIsVisible(topmostNode)) return;
     topmostNode = null;
@@ -5963,6 +6136,7 @@ function __mmxStatusMain(cfg) {
       // repopulate the Map we are about to clear. A dangling listener would
       // keep this whole closure (and the Map) alive for the page's lifetime.
       disposeCloud();
+      if (typeof clearSuperMenu === 'function') clearSuperMenu();
       if (typeof disposeSuperPins === 'function') disposeSuperPins();
       try { observer.disconnect(); } catch (e) {}
       try { expandGuardObserver.disconnect(); } catch (e) {}
@@ -6068,11 +6242,10 @@ export function buildBootstrapExpression(cfg) {
     // gate in the page function must not be raised. The shipped code never
     // sets display:flex; it only moves nodes.
     reorder: true,
-    // Selected-row background. The app default is rgba(10,10,10,0.04) which is
-    // very faint; these are the deepened / recoloured alternatives.
-    activeBg: 'rgba(239, 68, 68, 0.50)',
-    activeBgHover: 'rgba(239, 68, 68, 0.56)',
-    activeBar: 'rgba(0, 148, 252, 0.90)',
+    // Shared defaults for host and super-pinned selections. CLI overrides still win.
+    activeBg: 'light-dark(#d7e9ff,#25456b)',
+    activeBgHover: 'light-dark(#cce3ff,#2b507b)',
+    activeBar: 'light-dark(#2876d9,#75b6ff)',
     status: {},
     // 活跃运行元数据（daemon 下发的 { id, activeRunningSequence, activeRunningSinceMs,
     // sortable } 数组）。缺省空数组，调用方显式给值时覆盖。
