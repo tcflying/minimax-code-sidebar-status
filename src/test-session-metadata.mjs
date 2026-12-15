@@ -365,6 +365,13 @@ console.log('\n=== 10. 真实 SQL：node:sqlite(\':memory:\')，不碰真实库 
     check('10.16 恢复行重新进入 metadata', !!restored);
     check('10.17 恢复行 createdAtMs 原样不变', !!restored && restored.createdAtMs === T0 + 4);
     check('10.18 恢复行 archived 字段为 0', !!restored && restored.archived === 0);
+    ins.run('child', 'started', '', null, T0, 'mvs_arch1', 'task', 'hidden', 0);
+    ins.run('archived', 'started', '', null, T0, 'mvs_nullp', 'task', 'hidden', 1);
+    db2.refresh();
+    check('10.19 只统计未归档的 task', db2.runningSubagents === 1);
+    mem.exec("UPDATE local_runtime_sessions SET archived = 1 WHERE session_id = 'mvs_arch1'");
+    db2.refresh();
+    check('10.20 父会话归档后不再统计其 task', db2.runningSubagents === 0);
     mem.close();
   }
 }
@@ -434,6 +441,33 @@ console.log('\n=== 12. 归档按当前态过滤：过滤只在 SQL 里 ===');
   db.refresh();
   check('12.10 metadata 层不自行过滤 archived（过滤只在 SQL 里）',
     db.sessionMetadata().some((m) => m.id === 'mvs_arch2'));
+}
+
+console.log('\n=== 13. 运行子代理按活跃 task 子会话去重 ===');
+{
+  const rows = [];
+  const db = stubDb({ rows });
+  delete db.collectWaiting; // 使用生产逻辑合并子会话与后台任务的等待状态
+  db.refresh();
+  check('13.1 空库计数为 0', db.runningSubagents === 0);
+  const task = (id, parentSessionId, over) =>
+    srow({ id, parentSessionId, sessionKind: 'task', status: 'started', ...over });
+  rows.push(task('a', 'p'), task('b', 'p'), srow({ id: 'p', status: 'started' }));
+  db._stmtChildRunning.all = () => [{ p: 'p' }, { p: 'p' }];
+  db._stmtBgRunning.all = () => [{ o: 'p', kind: 'subagent' }, { o: 'p', kind: 'bash' }];
+  db.refresh();
+  check('13.2 同父两个 task，后台重复记录和 bash 不累加', db.runningSubagents === 2);
+  rows.push(srow({ id: 'q' }), ...Array.from('cdefg', id => task(id, 'q')),
+    task('a', 'p'), task('branch', 'p', { sessionKind: 'conversation' }),
+    task('done', 'q', { status: 'ended' }), task('orphan', 'missing'),
+    task('root', null), task('empty', ''), task('self', 'self'));
+  db._stmtChildRunning.all = () => rows.filter(r => r.parentSessionId && r.status === 'started')
+    .map(r => ({ p: r.parentSessionId }));
+  db.refresh();
+  check('13.3 两个父会话共 7 个，过滤重复、分叉、结束和无有效父会话的行', db.runningSubagents === 7);
+  for (const r of rows) if (r.sessionKind === 'task') r.status = 'ended';
+  db.refresh();
+  check('13.4 task 全部结束后归零，即使后台仍有记录', db.runningSubagents === 0);
 }
 
 console.log(`\npass=${pass} fail=${fail}`);

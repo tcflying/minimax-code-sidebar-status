@@ -4,7 +4,7 @@
 > 青绿竖条表示正在跑，琥珀色竖条表示在等子 agent，紫点表示中断需处理，红点表示出错。
 >
 > **不修改 `app.asar` 一个字节**，不改 Agent Runtime、权限和业务逻辑，可一键完全还原。
-> 附赠「永不自动展开」守卫、重启自愈链路、顶部「N 个运行中 · M 个在等子任务」汇总条。
+> 附赠「永不自动展开」守卫、重启自愈链路。会话列表顶部汇总运行中的会话数、运行中的本地子代理数和等待子任务的会话数。
 
 实测环境：MiniMax Code 3.0.74 / Electron 42.8.0 / Chromium 148 / Windows 11 (26200) / Node 24.18.0
 
@@ -16,7 +16,7 @@
 |---|---|---|
 | 会话行加状态点 | ❌ 无任何 UI 扩展点 | ✅ CDP 注入，已实测 |
 | running 一眼可见 | ❌ 无 | ✅ 四重信号：青绿竖条 + 未选中时的淡青绿底和青绿标题 + 呼吸动画 |
-| 一眼看到"有几个在跑" | ❌ 无 | ✅ 顶部「N 个运行中」汇总条 |
+| 一眼看到"有几个在跑" | ❌ 无 | ✅ 会话列表顶部「2 个运行中 · 子代理 5 · 1 个在等子任务」 |
 | 等子 agent 的会话也看得见 | ❌ 无 | ✅ 新增 `waiting` 琥珀色桶，本行同样置顶（见 15.6） |
 | **云端会话也有状态点** | ❌ 云端行 id 不在本地库，永无状态 | ✅ 订阅宿主事件总线累积状态，**倒序重放防复活**（见 15.7） |
 | running 行自动置顶 | ❌ 无 | ✅ **搬 DOM 排序，不改宿主样式**（默认开启，`--no-reorder` 可关，见 15.5） |
@@ -1372,7 +1372,7 @@ node .\tests\watchdog-heal-e2e.mjs 9331        # 杀掉守护，验证 watchdog 
 这次 PASS 是假的。没有这条，一个还没被换掉的旧文档就能骗出满分。
 
 `fix-coldstart.ps1` / `restart-cold.ps1` / `restart-e2e.ps1` 在动完进程之后还会再跑一遍
-"注入验收"——`verify-summary.mjs`（汇总条数字是否与实际 running 行一致）、
+"注入验收"——`verify-summary.mjs`（检查会话列表顶部汇总条的位置与显隐，核对去重后的运行和等待会话数，检查运行中的子代理数是否可读）、
 `verify-dot-sizes.mjs`（状态点实测尺寸）+ `verify-pip.mjs`（竖条样式）。
 
 **这些验收探针在仓库内的 `tests\` 下**，脚本用 `$PSScriptRoot` 的父目录派生路径，
@@ -1483,73 +1483,12 @@ error 圆点 6px → 8px；paused 保持 6px；done 不显示。
 | 标题色 | `var(--mmx-run-text)` | `var(--mmx-wait-text)` | 未选中时随浅色、深色主题切换 |
 | 呼吸 | `__mmxBar 1.6s` | **`__mmxBar 2.2s`** | 刻意更慢：这行自己没在干活，只是占位 |
 
-### 15.3 顶部「N 个运行中」汇总条
+### 15.3 会话列表顶部汇总条
 
-需求原话是"把在跑的自动移到置顶最上面"。**实测这条路走不通**，见 15.4。
-改做汇总条：在置顶区标题行正下方插一条胶囊，回答同一个问题——**有几个在跑**。
+汇总条位于本地/云端切换下方，紧靠超级置顶区之前。没有该区域时，汇总条紧靠普通置顶标题之前，不进入折叠动画容器。闪烁竖条后显示「2 个运行中 | 子代理 5 | 1 个在等子任务」。
+运行和等待数仍按列表中已挂载的本地与云端会话分别去重，同一会话出现多次只计一次。子代理数按本地所有有效、运行中的 task 子会话去重统计，包含未展开的子代理，不含云端子代理。
 
-```
-置顶
-┌──────────────────────────────────┐
-│ ▎ 2 个运行中                      │  ← #mmx-running-summary
-└──────────────────────────────────┘
-  ○ 对比多个 codex 集成 ChatGPT 的项目
-  ...
-```
-
-**插入位置是算出来的，不是猜的**。置顶区 `[data-pinned-section]` 的子节点结构实测为：
-
-```
-index 0  标题行（30px flex）
-index 1  ← 汇总条插这里
-index 2  折叠动画容器（grid grid-cols-[minmax(0,1fr)] transition-[grid-template-rows,opacity]）
-```
-
-**必须避开 index 2**——那是应用的折叠动画容器，往里插节点会直接搞坏展开动画。
-
-**前缀是闪烁竖条，不是圆点。** `step-end`（实测序列化为 `steps(1)`）给的是硬开关边缘，
-眼睛会锁上去；平滑淡入淡出只会变成又一次慢脉冲，重新混进列表噪音里。
-
-实测断言：
-
-```
-exists: true, text: "2 个运行中", shown: 2, paintedRunning: 2, countMatches: true
-display: flex, height: 23, width: 366, bg: rgba(34, 197, 94, 0.16)
-box-shadow: rgba(34, 197, 94, 0.45) 0px 0px 0px 1px inset
-indexInSection: 1, prevIsHeader: true, nextIsListGrid: true, visible: true
-
-前缀竖条 <i>：
-  3px × 13px  linear-gradient(rgb(74,222,128), rgb(22,163,74))
-  box-shadow rgba(34,197,94,0.7) 0 0 5px
-  animation __mmxBlink 1.2s  timing-function steps(1)  iteration infinite
-```
-
-`countMatches: true` 是关键——**条上写的数字必须等于实际 running 行数**，
-不是写死一个数。
-
-**没有新增任何 DOM 节点**：把 `ensureSummary()` 里早就建好的那个 `<i>` 指示点
-从「呼吸圆点」改样式成「闪烁竖条」，`#id i { … }` 一条 CSS 规则的事。
-建节点逻辑一行没改，所以 React 冲突面为零。无 running 时置
-`data-mmx-empty="1"` 自动隐藏。
-
-#### 汇总条现在也计入 waiting
-
-条上是**两段**，不是两行：
-
-```
-┌──────────────────────────────────────────────┐
-│ ▎ 2 个运行中 · 3 个在等子任务                │  ← #mmx-running-summary
-└──────────────────────────────────────────────┘
-```
-
-- 两段数的是**屏幕上真正画出来的行**（`runningOnScreen` / `waitingOnScreen`），
-  和 running 那段一样，滚出虚拟列表的不算。
-- **M = 0 时 waiting 整段 `display:none`**，不占位、不显示"0 个在等子任务"——
-  只有一个 running 时不该拖着一句废话在侧边栏上晃。
-- ⚠️ 与上面那句"没有新增任何 DOM 节点"**不矛盾，但要说清**：running 那段确实一个节点没加；
-  waiting 段是在**同一个 `ensureSummary()` 里一次性建好的一个 `<span data-mmx-wait>`**，
-  之后只改 `textContent` 和 `display`，**任何时候都不碰 `innerHTML`**
-  （`selftest` 本身就禁止破坏性 DOM 写入）。计数没变时连 `textContent` 都不写。
+等待数为 0 时隐藏等待段，子代理数为 0 时仍显示该数字。三项都为 0 时隐藏整条汇总。普通置顶和超级置顶的运行中行在浅色、深色主题下都有更明显的青绿色底色。
 
 ### 15.4 为什么不能让 running 行自动置顶（早期判死，后来推翻）
 
@@ -2053,7 +1992,7 @@ window.__mmxStatus.topmost()          // 不用点任何东西
 
 | 缺陷 | 原因 | 现在 |
 |---|---|---|
-| 汇总条被永久留在置顶区末尾 | `ensureSummary` 只校验"父节点是 section"，header 单独重挂的帧会把追加过的节点留在末尾，而父节点判据依然成立 | 位置也是正确性的一部分：必须是 `section.children[1]`，每轮复核 |
+| 汇总条被永久留在置顶区末尾 | `ensureSummary` 只校验"父节点是 section"，header 单独重挂的帧会把追加过的节点留在末尾，而父节点判据依然成立 | `ensureSummary` 每轮复核汇总条是否紧靠超级置顶区之前，无该区域时紧靠普通置顶区之前。仅位置不对时移动原节点 |
 | 标题叫「更多」的置顶会话被误点 | `pinnedTruncButton` 只按 `textContent` 全等匹配 | 结构 + 文案双判据：排除任何 `[data-session-id]` 子树内的按钮、要求父容器确实持有行、文案只认 asar 里那几种（含 `展开其余 N 项`） |
 | 展开记忆变成单向棘轮 | 宿主展开后**不渲染任何收起控件**（按钮只在 `ec && !eo` 时存在，且容器里只有 `el(!0)` 这一个 setter 调用点），用户回不去 | 在置顶区注入一个可见的「收起置顶」控件：只清**本工具**那一个 localStorage 键，并**明说**当前已展开的列表要等宿主重挂才收起。**不隐藏任何真实会话行** |
 
@@ -3663,7 +3602,7 @@ minimax-code-sidebar-status/
 │   ├── rebootstrap.mjs          一次性重新注入
 │   │
 │   │  ── 注入验收探针（由 fix-coldstart / restart-cold / restart-e2e 调用）──
-│   ├── verify-summary.mjs       汇总条：存在 / 位置 / 数字与实际 running 行一致
+│   ├── verify-summary.mjs       会话列表顶部汇总条位置与显隐 / 运行和等待会话去重数 / 运行子代理数字可读性
 │   ├── verify-dot-sizes.mjs     状态点实测渲染尺寸（配 dot-sizes.js）
 │   ├── dot-sizes.js             ↑ 上面那个的页面侧表达式，不是模块，不会被 import
 │   ├── verify-pip.mjs           汇总条前缀竖条：尺寸 / 渐变 / 发光 / 闪烁

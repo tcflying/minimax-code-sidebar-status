@@ -244,6 +244,7 @@ export class StatusDb {
     this._metadata = [];
     /** Active-running records of the last SUCCESSFUL refresh. See activeRunningMetadata(). */
     this._activeRunning = [];
+    this.runningSubagents = 0;
     /** id -> { subagent, bash } for every session that owns live work. */
     this.waitingDetail = new Map();
     this.refresh();
@@ -397,6 +398,14 @@ export class StatusDb {
       });
     }
 
+    // SESSIONS_SQL excludes archived rows. Check parents after the full read
+    // and count each child once, even if the join repeats it.
+    const runningTasks = new Set();
+    for (const { id, sessionKind, parentSessionId } of metadata) {
+      if (sessionKind === 'task' && id && parentSessionId && id !== parentSessionId &&
+          next.has(parentSessionId) && next.get(id).status === 'started') runningTasks.add(id);
+    }
+
     const detail = this.collectWaiting();
     this.waitingDetail = detail;
     StatusDb.applyWaitingOverlay(next, detail);
@@ -438,6 +447,7 @@ export class StatusDb {
     this._map = next;
     this._metadata = metadata;
     this._activeRunning = active;
+    this.runningSubagents = runningTasks.size;
     return this._map;
   }
 

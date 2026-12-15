@@ -317,11 +317,25 @@ check('置顶同时认 running 与 waiting',
   pageSrc.includes('data-mmx-bucket="running"]\'') && pageSrc.includes('data-mmx-bucket="waiting"]\''));
 check('置顶分组为 running 优先', pageSrc.includes('runW.concat(waitW)'));
 check('stats 统计 waiting', pageSrc.includes('waitingOnScreen'));
-check('汇总条传入 waiting 数', pageSrc.includes('updateSummary(stats.runningOnScreen, stats.waitingOnScreen)'));
+check('汇总条传入运行、等待和子代理数', /updateSummary\(stats\.runningOnScreen,\s*stats\.waitingOnScreen,\s*[^)]+\)/.test(pageSrc));
 check('汇总条有 waiting 段', pageSrc.includes('data-mmx-wait'));
-const palette = new Map(Array.from(pageSrc.matchAll(/--mmx-([a-z]+):\s*light-dark\((#[\da-f]{6}),\s*(#[\da-f]{6})\)/gi),
+check('超级置顶运行行沿用普通运行底色和字色', pageSrc.includes('.mmx-super-running{background:var(--mmx-run-bg);color:var(--mmx-run-text)}'));
+check('等待行底色保持不变', pageSrc.includes('--mmx-wait-bg:rgba(224,151,24,.09)'));
+const runningBg = pageSrc.match(/--mmx-run-bg:light-dark\(rgba\(15,159,143,([.\d]+)\),rgba\(44,193,174,([.\d]+)\)\)/);
+const palette = new Map(Array.from(pageSrc.matchAll(/--mmx-([a-z-]+):\s*light-dark\((#[\da-f]{6}),\s*(#[\da-f]{6})\)/gi),
   ([, key, light, dark]) => [key, [light.toLowerCase(), dark.toLowerCase()]]));
 for (const [i, theme] of ['浅色', '暗色'].entries()) {
+  const opacity = Number(runningBg?.[i + 1]);
+  check(theme + '运行底色强于原值', opacity > [0.065, 0.10][i] && opacity <= 1);
+  const channels = i ? [44, 193, 174] : [15, 159, 143];
+  const bg = channels.map(c => c * opacity + (i ? 24 : 255) * (1 - opacity));
+  const text = palette.get('run-text')?.[i].match(/[a-f\d]{2}/g).map(hex => parseInt(hex, 16));
+  const luminance = rgb => rgb.reduce((sum, c, j) => {
+    const x = c / 255;
+    return sum + [0.2126, 0.7152, 0.0722][j] * (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  const [dark, light] = [luminance(bg), luminance(text || [])].sort((a, b) => a - b);
+  check(theme + '运行标题对比度至少 4.5:1', text && (light + 0.05) / (dark + 0.05) >= 4.5);
   const colors = ['run', 'wait', 'paused', 'error', 'done'].map(key => palette.get(key)?.[i]);
   check(theme + '主题五种状态色均存在且互异', colors.every(Boolean) && new Set(colors).size === colors.length);
 }

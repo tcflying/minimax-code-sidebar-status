@@ -1,6 +1,4 @@
-// Verify the running summary bar: does it exist, is it in the RIGHT place,
-// does the number match the rows actually painted as running, and does it hide
-// itself when nothing is running.
+// Verify placement, deduplicated session counts, subagents and visibility.
 //
 //   node verify-summary.mjs [port]
 import { listTargets, CdpSession } from '../src/lib/cdp.mjs';
@@ -23,47 +21,44 @@ await s.send('Runtime.enable').catch(() => {});
 
 const r = await s.evaluate(`(() => {
   const bar = document.getElementById('mmx-running-summary');
-  const sec = document.querySelector('[data-pinned-section]');
-  const paintedRunning = document.querySelectorAll('[data-mmx-dot][data-mmx-bucket="running"]').length;
-
-  if (!bar) {
-    return { exists: false, paintedRunning, reason: 'bar not found' };
+  if (!bar) return { exists: false, ok: false, reason: 'bar not found' };
+  const anchor = document.getElementById('mmx-super-pins') || document.querySelector('[data-pinned-section]');
+  const placed = !!anchor && bar.nextSibling === anchor && document.querySelectorAll('#mmx-running-summary').length === 1;
+  const sessions = new Map();
+  for (const dot of document.querySelectorAll('[data-mmx-dot][data-mmx-bucket]')) {
+    const id = dot.closest('[data-session-id]')?.getAttribute('data-session-id');
+    if (id && !sessions.has(id)) sessions.set(id, dot.getAttribute('data-mmx-bucket'));
   }
-  const b = bar.querySelector('b');
-  const shown = b ? Number(b.textContent) : null;
+  const count = bucket => [...sessions.values()].filter(value => value === bucket).length;
+  const paintedRunning = count('running');
+  const paintedWaiting = count('waiting');
+  const read = segment => {
+    const text = segment?.querySelector('b')?.textContent.trim();
+    return /^[0-9]+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : null;
+  };
+  const wait = bar.querySelector('[data-mmx-wait]');
+  const agents = bar.querySelector('[data-mmx-subagents]');
+  const shown = read(bar), waiting = read(wait), runningSubagents = read(agents);
+  const countMatches = shown === paintedRunning && waiting === paintedWaiting && runningSubagents !== null;
   const cs = getComputedStyle(bar);
   const br = bar.getBoundingClientRect();
-
-  // Placement: must sit between the header row and the grid list container.
-  const kids = Array.from(sec.children);
-  const idx = kids.indexOf(bar);
-  const prev = kids[idx - 1];
-  const next = kids[idx + 1];
-
+  const visible = cs.display !== 'none' && br.height > 0;
+  const empty = !paintedRunning && !paintedWaiting && !runningSubagents;
+  const emptyFlag = bar.getAttribute('data-mmx-empty');
+  const visibilityMatches = visible === !empty && emptyFlag === (empty ? '1' : '0')
+    && !!wait && (getComputedStyle(wait).display !== 'none') === (paintedWaiting > 0)
+    && !!agents && (empty || getComputedStyle(agents).display !== 'none');
   return {
-    exists: true,
-    text: (bar.textContent || '').trim(),
-    shown,
-    paintedRunning,
-    // The judgement must be able to FAIL: a bar showing a stale number is
-    // worse than no bar.
-    countMatches: shown === paintedRunning,
-    display: cs.display,
-    emptyFlag: bar.getAttribute('data-mmx-empty'),
-    height: Math.round(br.height),
-    width: Math.round(br.width),
-    bg: cs.backgroundColor,
-    // Is it really below the "置顶" header and above the animated list?
-    indexInSection: idx,
-    prevIsHeader: !!prev && (prev.textContent || '').trim().slice(0, 2) === '置顶',
-    nextIsListGrid: !!next && /grid/.test(getComputedStyle(next).display),
-    visible: cs.display !== 'none' && br.height > 0,
+    exists: true, ok: placed && countMatches && visibilityMatches, placed,
+    text: bar.textContent.trim(), shown, paintedRunning, waiting, paintedWaiting, runningSubagents,
+    countMatches, visibilityMatches, visible, display: cs.display, emptyFlag,
+    height: Math.round(br.height), width: Math.round(br.width), bg: cs.backgroundColor,
   };
 })()`);
 
 console.log('=== 汇总条实测 ===');
 console.log(JSON.stringify(r, null, 2));
-console.log(r.countMatches ? '\nPASS 数字与实际 running 行数一致' : '\nFAIL 数字与实际不符');
+console.log(r.ok ? '\nPASS 汇总条位置、计数和显示正确' : '\nFAIL 汇总条检查未通过');
 
 // screenshot
 try {

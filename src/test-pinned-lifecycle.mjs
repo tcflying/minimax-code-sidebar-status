@@ -98,9 +98,8 @@ let caretSrc = CARET_BLOCK;
 let disposeSrc = DISPOSE_BLOCK;
 
 if (MUT === 's1') {
-  summarySrc = mutate(summarySrc,
-    'if (bar && bar.parentElement === sec && sec.children[1] === bar) return bar;',
-    'if (bar && bar.parentElement === sec) return bar;', 's1');
+  const lookup = 'var bar = document.getElementById(SUMMARY_ID);';
+  summarySrc = mutate(summarySrc, lookup, lookup + ' if (bar && bar.parentElement) return bar;', 's1');
 } else if (MUT === 's2') {
   pinnedSrc = mutate(pinnedSrc,
     "if (b.closest && b.closest('[data-session-id]')) return null;",
@@ -202,7 +201,7 @@ function makePinnedPage(opts = {}) {
     'localStorage',
     'SUMMARY_ID',
     'MARK',
-    pinnedSrc + '\nreturn { pinnedTruncButton, ensurePinnedCollapse, onPinnedCollapseClick,' +
+    summarySrc + pinnedSrc + '\nreturn { updateSummary, pinnedTruncButton, ensurePinnedCollapse, onPinnedCollapseClick,' +
       ' rememberPinnedMore, restorePinnedMore, onPinnedMoreClick, state: pinnedMoreState,' +
       ' key: PINNED_MORE_KEY };'
   );
@@ -267,21 +266,25 @@ console.log('\n=== 1. 汇总条位置：父节点对还不够 ===');
   const dom = makeDom();
   const factory = new Function('document', 'SUMMARY_ID', summarySrc + '\nreturn { ensureSummary, updateSummary };');
   const api = factory(dom.document, 'mmx-running-summary');
-  const { sec, list } = buildSection(dom);
-  api.updateSummary(3, 1);
-  let bar = dom.getElementById('mmx-running-summary');
-  check('1.1 汇总条建在 header 之后、置顶列表之前',
-    sec.children[1] === bar && sec.children[2] === list, `children=${sec.children.length}`);
-  // A frame that remounts only the header strands anything appended earlier.
-  sec.removeChild(bar);
-  sec.appendChild(bar);
-  check('1.1 前置条件：模拟把汇总条挪到了 section 末尾', sec.children[sec.children.length - 1] === bar);
-  api.updateSummary(3, 1);
-  bar = dom.getElementById('mmx-running-summary');
-  check('1.2 下一轮把位置修回来（不是只看父节点）', sec.children[1] === bar,
-    `index=${sec.children.indexOf(bar)}`);
+  const { sec, header, list } = buildSection(dom);
+  api.updateSummary(3, 1, 2);
+  const bar = dom.getElementById('mmx-running-summary');
+  check('1.1 汇总条在普通置顶标题之前', bar.nextSibling === sec);
+  const parent = bar.parentElement;
+  parent.appendChild(bar);
+  check('1.1 前置条件：模拟把汇总条挪到了末尾', !bar.nextSibling);
+  api.updateSummary(3, 1, 2);
+  check('1.2 下一轮把位置修回来（不是只看父节点）', bar.nextSibling === sec);
   check('1.2 复用同一个节点而不是新建', dom.getElementById('mmx-running-summary') === bar);
-  check('1.2 置顶列表没有被挪动', sec.children[2] === list);
+  check('1.2 置顶列表没有被挪动', header.nextSibling === list);
+  const panel = dom.el('div', { id: 'mmx-super-pins' });
+  parent.insertBefore(panel, sec);
+  api.updateSummary(3, 1, 2);
+  check('1.2 超级区出现时汇总条移至其前', bar.nextSibling === panel && panel.nextSibling === sec);
+  panel.remove();
+  api.updateSummary(3, 1, 2);
+  check('1.2 超级区移除后只保留一条汇总', bar.nextSibling === sec
+    && dom.document.querySelectorAll('#mmx-running-summary').length === 1);
   check('1.3 没有置顶容器时不建汇总条', (() => {
     const empty = makeDom();
     const api2 = factory(empty.document, 'mmx-running-summary');
@@ -388,6 +391,8 @@ console.log('\n=== 3. 展开记忆不是单向棘轮 ===');
 {
   const p = makePinnedPage({ stored: { mmxStatusPinnedMore: '1' } });
   const { sec, rowNodes, truncBtn } = buildSection(p.dom, { rows: 9, trunc: false });
+  p.api.updateSummary(1, 0, 2);
+  const summary = p.dom.getElementById('mmx-running-summary');
   check('3.1 前置条件：记忆为展开', p.api.state.want === true);
   const btn = p.api.ensurePinnedCollapse();
   check('3.1 展开态出现「收起置顶」控件', !!btn, btn ? btn.textContent : '(none)');
@@ -407,6 +412,7 @@ console.log('\n=== 3. 展开记忆不是单向棘轮 ===');
   check('3.3 真实点击清掉本工具的记忆', p.api.state.want === false, `want=${p.api.state.want}`);
   check('3.3 记忆落盘也被清掉', p.localStorage.dump().mmxStatusPinnedMore === '0',
     JSON.stringify(p.localStorage.dump()));
+  check('3.3 收起普通置顶不移走顶部汇总条', summary.nextSibling === sec);
   check('3.3 控件自己消失', p.dom.document.getElementById('mmx-pinned-collapse') === null);
   void truncBtn;
 }
@@ -806,12 +812,19 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
   }
   {
     // The bar must render the DEDUPED numbers, not the row count.
-    const { dom } = boot({ mvs_dup: 'running' }, [['pinned', 'mvs_dup'], ['list', 'mvs_dup']]);
+    const { dom, api } = boot({ mvs_dup: 'running' }, [['pinned', 'mvs_dup'], ['list', 'mvs_dup']],
+      { runningSubagents: 3 });
     const bar = dom.getElementById('mmx-running-summary');
     check('8.2 前置：汇总条建出来了', !!bar);
     check('8.2 汇总条数字是去重后的 1（不是 2）',
       !!bar && bar.querySelector('b').textContent === '1',
       `got=${bar && bar.querySelector('b').textContent}`);
+    const agents = () => dom.getElementById('mmx-running-summary')?.querySelector('[data-mmx-subagents]');
+    check('8.2 重复行不倍增未展开的子代理总数', agents()?.querySelector('b')?.textContent === '3');
+    api.refresh({ mvs_dup: 'running' }, [], [], 0);
+    check('8.2 运行中即使子代理归零也显示', agents()?.querySelector('b')?.textContent === '0' && agents().style.display !== 'none');
+    api.refresh({ mvs_dup: 'waiting' }, [], [], 4);
+    check('8.2 刷新时独立更新子代理数量', agents()?.querySelector('b')?.textContent === '4');
   }
 
   // ---- 8.3 A9: dot 的 role / aria-label / title ----
@@ -878,13 +891,9 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
       bar.getAttribute('role') === 'group', `role=${bar.getAttribute('role')}`);
     check('8.6 汇总条有中文 aria-label', CJK.test(aria), `aria-label=${aria}`);
     check('8.6 汇总条有中文 title', CJK.test(title), `title=${title}`);
-    // The legend must not invent anything the page never receives: snapshot()
-    // is { id: bucket }, so there is no error text and no subagent count to
-    // show (the three forbidden claims in 1003.md §14.30.4).
-    check('8.6 图例不声称显示错误原文或子任务个数',
-      !/错误原文|个子代理|子任务数|个错误/.test(title + aria), title.slice(0, 70));
-    // Attributes only: no new child, no new text, no layout shift.
-    check('8.6 图例没有给汇总条加子节点（分段数仍是 3）', bar.children.length === 3,
+    check('8.6 图例不声称显示错误原文或错误计数',
+      !/错误原文|个错误/.test(title + aria), title.slice(0, 70));
+    check('8.6 图例没有额外子节点（圆点、运行、等待、子代理）', bar.children.length === 4,
       `children=${bar.children.length}`);
     // textContent aggregates descendants, so this reads the number AND the
     // label together -- a legend must not be able to eat either one.
@@ -1189,8 +1198,8 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
     check('8.10 后缀期间 aria-label 追加「数据可能过期」',
       /数据可能过期/.test(String(bar.getAttribute('aria-label'))),
       String(bar.getAttribute('aria-label')));
-    check('8.10 后缀是加在文本上的，不是加了一个子节点（分段数仍是 3）',
-      bar.children.length === 3, `children=${bar.children.length}`);
+    check('8.10 后缀是加在文本上的，不是加了一个子节点（分段数仍是 4）',
+      bar.children.length === 4, `children=${bar.children.length}`);
     check('8.10 只标注，不动宿主那一份：点还在，桶没变',
       !!n.rows['mvs_a@list'].querySelector(':scope > [data-mmx-dot][data-mmx-bucket="running"]'),
       'dotGone');

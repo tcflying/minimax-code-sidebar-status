@@ -616,6 +616,7 @@ export function createRefreshLoop({
               ...bootstrapConfig,
               // 重新注入也是一次投递：页面被换掉了，之前没送达的新会话要再送一遍。
               newMainSessions: newMain,
+              runningSubagents: db.runningSubagents,
               activeRunningMetadata: activeMeta.length ? activeMeta : undefined,
             })
           );
@@ -793,7 +794,8 @@ export function createRefreshLoop({
       expression = buildRefreshExpression(
         db.snapshot(),
         newMain ? newMain : undefined,
-        activeMeta.length ? activeMeta : undefined
+        activeMeta.length ? activeMeta : undefined,
+        db.runningSubagents
       );
     } catch (e) {
       // Synchronous failure (snapshot() threw): same channel.
@@ -953,6 +955,7 @@ async function main() {
       // initial.newMainSessions, and only the ids it really applied are
       // dropped from the pending list.
       newMainSessions: newMain,
+      runningSubagents: db.runningSubagents,
       activeRunningMetadata: typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [],
     })
   );

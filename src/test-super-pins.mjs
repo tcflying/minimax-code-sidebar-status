@@ -81,6 +81,11 @@ function mount(ids) {
   return { list, section };
 }
 const panel = () => document.querySelector('#mmx-super-pins');
+const summary = () => document.getElementById('mmx-running-summary');
+function checkSummary(anchor) {
+  assert.equal(document.querySelectorAll('#mmx-running-summary').length, 1);
+  assert.ok(summary().nextSibling === anchor, 'summary must immediately precede the first pinned section');
+}
 const star = (parent, id) => {
   const buttons = parent.querySelectorAll('[data-mmx-super-toggle="' + id + '"]');
   assert.equal(buttons.length, 1, 'expected one star for ' + id);
@@ -151,6 +156,7 @@ function drag(from, to, mode = 'drop') {
 let { list, section } = mount(['a', 'b', 'c']);
 function check(ids) {
   assert.equal(document.querySelectorAll('#mmx-super-pins').length, 1);
+  checkSummary(panel());
   assert.ok(panel().nextSibling === section, 'panel must immediately precede pinned section');
   const items = panel().querySelectorAll('[data-mmx-super-id]');
   assert.deepEqual(items.map(n => n.getAttribute('data-mmx-super-id')), ids);
@@ -282,6 +288,11 @@ function open(id, expected = list.querySelector('[data-session-id="' + id + '"]'
 }
 try {
   inject();
+  check([]);
+  star(list, 'a');
+  check(['a']);
+  star(panel(), 'a');
+  check([]);
   const order = ['c', 'a', 'b'];
   for (const [i, id] of order.entries()) {
     star(list, id);
@@ -351,6 +362,13 @@ try {
     unpinFromMenu('d', true);
     check(order);
   }
+  const stableBar = summary();
+  const observer = new observers.MutationObserver(records => {
+    for (const record of records) {
+      assert.ok(![...record.addedNodes, ...record.removedNodes].includes(stableBar), 'summary moved during refresh');
+    }
+  });
+  observer.observe(root, { childList: true });
   const rows = list.children, cases = new Set();
   for (const a of rows) for (const b of rows) if (a !== b) {
     for (const c of rows) if (c !== a && c !== b) {
@@ -368,6 +386,8 @@ try {
       }
     }
   }
+  observer.disconnect();
+  assert.ok(summary() === stableBar);
   assert.equal(cases.size, 384);
   const lost = list.querySelector('[data-session-id="c"]');
   lost.remove();
@@ -383,7 +403,7 @@ try {
   grouped.remove();
 
   // The pinned section disappears, but its sidebar and one grouped copy survive.
-  const before = root.insertBefore(el('header'), panel());
+  const before = root.insertBefore(el('header'), summary());
   const remaining = row('b');
   const project = root.appendChild(el('div', { class: 'group' }, [remaining]));
   settle();
@@ -391,7 +411,7 @@ try {
   section.remove();
   settle();
   assert.ok(panel(), 'same sidebar still has a grouped source');
-  assert.ok(before.nextSibling === panel() && panel().nextSibling === project, 'panel moved');
+  assert.ok(before.nextSibling === summary() && summary().nextSibling === panel() && panel().nextSibling === project, 'panel moved');
   assert.deepEqual(document.querySelectorAll('[data-mmx-super-id]').map(n => n.getAttribute('data-mmx-super-id')), order);
   assert.deepEqual(JSON.parse(storage.get(key)), order);
   open('b', remaining);
@@ -405,11 +425,11 @@ try {
   open('b');
 
   // Both sources vanish for a frame. Only the same grouped copy returns later.
-  root.insertBefore(before, panel());
+  root.insertBefore(before, summary());
   const after = root.appendChild(el('footer'));
   settle();
   check(order);
-  assert.ok(before.nextSibling === panel() && section.nextSibling === after);
+  assert.ok(before.nextSibling === summary() && section.nextSibling === after);
   project.remove();
   section.remove();
   settle();
@@ -418,7 +438,7 @@ try {
   root.appendChild(project);
   settle();
   assert.ok(panel(), 'late grouped source must restore the panel without refresh');
-  assert.ok(before.nextSibling === panel() && panel().nextSibling === after, 'lost original slot');
+  assert.ok(before.nextSibling === summary() && summary().nextSibling === panel() && panel().nextSibling === after, 'lost original slot');
   assert.deepEqual(document.querySelectorAll('[data-mmx-super-id]').map(n => n.getAttribute('data-mmx-super-id')), order);
   open('b', remaining);
   project.remove();

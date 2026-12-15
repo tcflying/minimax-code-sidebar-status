@@ -151,14 +151,15 @@ function __mmxStatusMain(cfg) {
 
       // ---- running summary and pinned-list control ----
       '#' + SUMMARY_ID + '{',
-      '  display:flex;align-items:center;gap:7px;',
-      '  height:23px;margin:0 0 3px 6px;padding:0 9px;',
+      '  display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;',
+      '  min-height:23px;flex:none;margin:0 0 3px 6px;padding:4px 7px;box-sizing:border-box;',
       '  border-radius:7px;',
-      '  background:var(--mmx-run-bg);',
+      '  background:light-dark(rgba(15,159,143,.08),rgba(44,193,174,.12));',
       '  box-shadow:inset 0 0 0 1px rgba(20,155,142,.19);',
       '  color:var(--mmx-run-text);font-size:11px;font-weight:600;line-height:15px;',
-      '  pointer-events:none;white-space:nowrap;',
+      '  pointer-events:none;white-space:normal;overflow-wrap:anywhere;',
       '}',
+      '#' + SUMMARY_ID + ' span{white-space:nowrap;}',
       '#' + SUMMARY_ID + '[data-mmx-empty="1"]{ display:none; }',
       '#' + SUMMARY_ID + ' i{',
       '  width:3px;height:13px;border-radius:2px;flex:none;',
@@ -166,10 +167,10 @@ function __mmxStatusMain(cfg) {
       '}',
       '@keyframes __mmxBlink{0%,100%{opacity:1}50%{opacity:.72}}',
       '#' + SUMMARY_ID + ' b{ font-weight:700; }',
+      '#' + SUMMARY_ID + ' [data-mmx-subagents],#' + SUMMARY_ID + ' [data-mmx-wait]{',
+      '  padding-left:6px;border-left:1px solid currentColor;',
+      '}',
       '#' + SUMMARY_ID + ' [data-mmx-wait]{',
-      '  display:inline-flex;align-items:center;gap:4px;',
-      '  margin-left:9px;padding-left:9px;',
-      '  border-left:1px solid rgba(202,135,22,.32);',
       '  color:var(--mmx-wait-text);',
       '}',
       '[data-mmx-pinned-collapse]{background:var(--mmx-mist);color:var(--mmx-heading);box-shadow:inset 0 0 0 1px var(--mmx-edge)}',
@@ -222,8 +223,8 @@ function __mmxStatusMain(cfg) {
       '  --mmx-mist:light-dark(#eef5ff,#1c2a40);--mmx-edge:light-dark(#d1e2fa,#344968);',
       '  --mmx-heading:light-dark(#244f87,#b2d1ff);--mmx-ink:light-dark(#20334c,#e4edfa);',
       '  --mmx-hover:rgba(75,142,232,.09);',
-      '  --mmx-run:light-dark(#10877e,#50c9bb);--mmx-run-text:light-dark(#086660,#8ce0d5);',
-      '  --mmx-run-bg:light-dark(rgba(15,159,143,.065),rgba(44,193,174,.10));',
+      '  --mmx-run:light-dark(#10877e,#50c9bb);--mmx-run-text:light-dark(#075953,#8ce0d5);',
+      '  --mmx-run-bg:light-dark(rgba(15,159,143,.22),rgba(44,193,174,.24));',
       '  --mmx-wait:light-dark(#b77709,#eeb44c);--mmx-wait-text:light-dark(#875300,#ffd183);',
       '  --mmx-wait-bg:rgba(224,151,24,.09);',
       '  --mmx-paused:light-dark(#8262bf,#b9a0f2);--mmx-error:light-dark(#d74255,#ff8290);',
@@ -346,44 +347,36 @@ function __mmxStatusMain(cfg) {
   // ---------------------------------------------------------------------
   // Running summary bar.
   //
-  // Inserted directly after the pinned section's HEADER row, never inside the
-  // grid/collapse container: that container is a display:grid whose height is
-  // driven by transition-[grid-template-rows,opacity], so a child added there
-  // corrupts the collapse animation.
+  // Keep the bar outside the pinned section and its animated collapse grid.
   //
   // Rows can be re-rendered at any time, so the node is re-found by id on
   // every pass instead of being cached.
   // ---------------------------------------------------------------------
   function ensureSummary() {
     var sec = document.querySelector('[data-pinned-section]');
-    if (!sec) return null;
     var bar = document.getElementById(SUMMARY_ID);
-    // Right parent is not enough. The section's children are remounted
-    // independently by React, and a frame that remounts only the header leaves
-    // anything we appended at the END of the section -- under the pinned list,
-    // where it then stays, because parentElement === sec still held and the old
-    // check returned early. So the position is part of what "already correct"
-    // means: the bar has to be the second child, right behind the header.
-    if (bar && bar.parentElement === sec && sec.children[1] === bar) return bar;
-    if (bar) bar.remove();
-    // The header is the first child (a 30px flex row) and the pinned list is
-    // what follows it; the bar belongs between them.
+    var panel = document.getElementById('mmx-super-pins');
+    var anchor = panel && (!sec || panel.parentElement === sec.parentElement) ? panel : sec;
+    if (!anchor || !anchor.parentElement) {
+      if (bar) bar.remove();
+      return null;
+    }
+    if (bar) {
+      if (bar.nextSibling !== anchor) anchor.parentElement.insertBefore(bar, anchor);
+      return bar;
+    }
     bar = document.createElement('div');
     bar.id = SUMMARY_ID;
-    // 颜色图例（A10）。汇总条本来就有计数文字，所以这里【不是】"补一段文字"，
-    // 而是给整条汇总一个可触达的静态说明：只写 title / aria-label / role，
-    // 不加任何子节点、不改计数文案、不动插入位置，所以 bar.children 的分段数
-    // 仍然是 3（pip + running + waiting），置顶列表也不会被挤。
-    //
+    // 图例只用属性，不占用汇总条的可见空间。
     // role="group" 不是装饰：一个没有 role 的裸 <div> 上的 aria-label 多数读屏
     // 直接忽略，写上去等于没写。group 只影响可及性树，不参与布局。
     bar.setAttribute('role', 'group');
     bar.setAttribute('title', '状态点图例：青绿=正在运行，琥珀=有子代理在运行，'
       + '紫=本轮已中断或已取消，红=上一轮失败或存在错误，灰=上一轮已完成（需开启）。'
-      + '数字按会话计，同一个会话在置顶区和列表里各出现一行也只计一次。');
+      + '子代理按本地运行总数统计。其余数字按会话计，同一个会话在置顶区和列表里各出现一行也只计一次。');
     bar.setAttribute('aria-label', '会话状态汇总。状态点图例：青绿色正在运行，'
       + '琥珀色有子代理在运行，紫色本轮已中断或已取消，红色上一轮失败或存在错误，'
-      + '灰色上一轮已完成。数字按会话去重，同一个会话出现两行也只计一次。');
+      + '灰色上一轮已完成。子代理按本地运行总数统计。其余数字按会话去重，同一个会话出现两行也只计一次。');
     // No innerHTML: the selftest bans destructive DOM writes, and assigning
     // innerHTML to a node inside a React-owned tree is exactly the kind of
     // thing that gets silently reverted on the next render.
@@ -393,8 +386,7 @@ function __mmxStatusMain(cfg) {
     num.textContent = '0';
     label.appendChild(num);
     label.appendChild(document.createTextNode(' 个运行中'));
-    // Second segment for the waiting bucket. Built once and reused, never
-    // innerHTML (the selftest bans destructive DOM writes).
+    // Hide the waiting segment when there is no waiting session.
     var wait = document.createElement('span');
     wait.setAttribute('data-mmx-wait', '1');
     var waitNum = document.createElement('b');
@@ -404,30 +396,26 @@ function __mmxStatusMain(cfg) {
     wait.style.display = 'none';
     bar.appendChild(pip);
     bar.appendChild(label);
+    var agents = document.createElement('span');
+    agents.setAttribute('data-mmx-subagents', '1');
+    agents.appendChild(document.createTextNode('子代理 '));
+    agents.appendChild(document.createElement('b'));
+    bar.appendChild(agents);
     bar.appendChild(wait);
-    // children[1] is the slot right after the header; null means 'append', which
-    // on a header-only section is the same index anyway.
-    sec.insertBefore(bar, sec.children[1] || null);
+    anchor.parentElement.insertBefore(bar, anchor);
     return bar;
   }
 
-  function updateSummary(runningOnScreen, waitingOnScreen) {
+  function updateSummary(runningOnScreen, waitingOnScreen, runningSubagents) {
     var bar = ensureSummary();
     if (!bar) return;
-    // Count only what the user can actually see right now, not the database
-    // total: a running session scrolled out of the virtualised list is not
-    // something they can act on by looking.
-    //
-    // runningOnScreen ALREADY includes cloud rows. apply() increments it for
-    // every running bucket regardless of which source produced it, because a
-    // cloud running row is painted with the exact same teal bar and teal
-    // tint as a local one. So the bar keeps its two segments: the "running"
-    // number is local + cloud, and the empty predicate below therefore hides
-    // the bar only when local AND cloud are both zero. Passing a third
-    // argument here and summing it separately was rejected: it would show the
-    // user two numbers for one state.
+    // On-screen session counts already merge local and cloud rows. The daemon
+    // supplies the independent local subagent total, including collapsed rows.
     var n = runningOnScreen || 0;
     var w = waitingOnScreen || 0;
+    var count = runningSubagents || 0;
+    var agents = bar.querySelector('[data-mmx-subagents]').querySelector('b');
+    if (agents.textContent !== String(count)) agents.textContent = String(count);
     var b = bar.querySelector('b');
     if (b && b.textContent !== String(n)) b.textContent = String(n);
     // Only touch the waiting segment when its value actually changed, and keep
@@ -440,7 +428,8 @@ function __mmxStatusMain(cfg) {
       var want = w === 0 ? 'none' : '';
       if (seg.style.display !== want) seg.style.display = want;
     }
-    bar.setAttribute('data-mmx-empty', n === 0 && w === 0 ? '1' : '0');
+    var empty = n === 0 && w === 0 && count === 0 ? '1' : '0';
+    if (bar.getAttribute('data-mmx-empty') !== empty) bar.setAttribute('data-mmx-empty', empty);
   }
 
   // A13: daemon 掉线的过期标注。
@@ -453,8 +442,7 @@ function __mmxStatusMain(cfg) {
   // 最后一次告诉我们的样子，只是旁边多一句"这是 N 秒前的"。刷新一恢复，后缀
   // 自动摘掉。
   //
-  // 后缀挂成一个【文本节点】，不是第四个子元素：element.children 只数元素节点，
-  // 所以分段数仍然是 3（pip + running + waiting），布局与 8.6 钉住的那条不变。
+  // 后缀使用文本节点，保留现有计数元素。
   // aria-label 用一句可识别的标记恢复：把标记句之后的部分切掉就回到原始那句，
   // 于是条被宿主重建（ensureSummary 重新建一个）之后也不需要额外的记忆。
   //
@@ -1200,6 +1188,8 @@ function __mmxStatusMain(cfg) {
       cancelSuperDrag();
       if (!superAnchor && superPanel.isConnected) {
         var slot = Array.prototype.indexOf.call(sidebar.childNodes, superPanel);
+        // Save the host slot before both nodes disappear, not the temporary bar.
+        if (slot > 0 && sidebar.childNodes[slot - 1].id === SUMMARY_ID) slot--;
         superAnchor = { parent: sidebar, before: sidebar.childNodes[slot - 1], after: superPanel.nextSibling, slot: slot };
         superPanel.remove();
       }
@@ -1369,7 +1359,7 @@ function __mmxStatusMain(cfg) {
       if (fromCloud) stats.cloudOnScreen++;
     }
 
-    updateSummary(stats.runningOnScreen, stats.waitingOnScreen);
+    stats.runningSubagents = cfg.runningSubagents || 0;
     // A13 的掉线标注：daemon 在调 refresh 之前把服务器时间写在 api.__sentAt 上，
     // 这里读一次就【清掉】——不清的话，下一趟 apply（MutationObserver 或那 3s
     // 定时器都会触发它）会把同一个旧时间戳当成"刚刚刷新过"，标注就永远不出现。
@@ -1381,7 +1371,7 @@ function __mmxStatusMain(cfg) {
         api.__sentAt = 0;
       }
     } catch (e) { /* never break the host app */ }
-    updateStaleNote(Date.now() - lastRefreshAt);
+
     // Must run AFTER the dots are painted: the hoister keys off the bucket
     // attribute the loop above just set.
     stats.reorder = applyReorder();
@@ -1418,6 +1408,8 @@ function __mmxStatusMain(cfg) {
     // （旧调用方没接）时保留旧宿主序语义，不 fail-closed。
     pinnedPromoteTick(sharedTopmostCap, map, cfg.activeRunningMetadata);
     if (typeof syncSuperPins === 'function') syncSuperPins();
+    updateSummary(stats.runningOnScreen, stats.waitingOnScreen, stats.runningSubagents);
+    updateStaleNote(Date.now() - lastRefreshAt);
 
     // The sidebar is virtualised, so rows are constantly created and destroyed.
     // Drop detached rows from the bookkeeping Set, otherwise a long-running
@@ -1702,11 +1694,8 @@ function __mmxStatusMain(cfg) {
     btn.style.cssText = 'display:flex;align-items:center;height:23px;margin:0 0 3px 6px;padding:0 9px;' +
       'border:0;border-radius:7px;font-size:11px;font-weight:600;cursor:pointer;';
     btn.addEventListener('click', onPinnedCollapseClick);
-    // Right behind the summary bar, i.e. in front of the pinned list and not
-    // inside it.
-    var bar = document.getElementById(SUMMARY_ID);
-    var anchor = (bar && bar.parentElement === sec && sec.children[1] === bar) ? sec.children[2] : sec.children[1];
-    sec.insertBefore(btn, anchor || null);
+    // Keep the collapse control below the ordinary pinned header.
+    sec.insertBefore(btn, sec.children[1] || null);
     return btn;
   }
 
@@ -6159,11 +6148,12 @@ function __mmxStatusMain(cfg) {
     // (rows / painted / removed / unknownIds) were unobservable and a stale-dot
     // regression could not be asserted by any test. Return the paint stats and
     // carry the collapse result inside them.
-    refresh: function (nextStatus, newMainSessions, activeRunningMetadata) {
+    refresh: function (nextStatus, newMainSessions, activeRunningMetadata, runningSubagents) {
       cfg.status = nextStatus || {};
       // 第三参：daemon 下发的活跃运行元数据，存进 cfg 供 apply() 转发给上浮段。
       // 第二参 newMainSessions 页面侧照旧不读（new-main 语义不动）。
       if (activeRunningMetadata !== undefined) cfg.activeRunningMetadata = activeRunningMetadata;
+      if (runningSubagents !== undefined) cfg.runningSubagents = runningSubagents;
       var painted = apply();
       var collapse = enforceNoAutoExpand();
       painted.collapse = collapse;
@@ -6293,12 +6283,13 @@ export function buildBootstrapExpression(cfg) {
     // lastRefreshAt。缺省就是 undefined，页面退回"注入那一刻的页面时间"——那正是
     // 没有 daemon 时（手动注入、离线套件）该有的行为。
     sentAt: 0,
+    runningSubagents: 0,
     ...cfg,
   };
   return `(${PAGE_FN})(${JSON.stringify(full)})`;
 }
 
-export function buildRefreshExpression(statusMap, newMainSessions, activeRunningMetadata) {
+export function buildRefreshExpression(statusMap, newMainSessions, activeRunningMetadata, runningSubagents) {
   // topmost is a pure READ of the page: it resolves the host's own pin hook and
   // reports what it found, it never pins anything. It rides along with the
   // periodic refresh so the daemon log carries the capability and its reason
@@ -6318,8 +6309,11 @@ export function buildRefreshExpression(statusMap, newMainSessions, activeRunning
   // working unchanged; the page side that reads the second argument is a
   // separate change and may simply ignore it until then.
   const args = [JSON.stringify(statusMap)];
-  if (newMainSessions !== undefined) args.push(JSON.stringify(newMainSessions));
-  if (activeRunningMetadata !== undefined) args.push(JSON.stringify(activeRunningMetadata));
+  if (newMainSessions !== undefined || activeRunningMetadata !== undefined || runningSubagents !== undefined)
+    args.push(JSON.stringify(newMainSessions) ?? 'undefined');
+  if (activeRunningMetadata !== undefined || runningSubagents !== undefined)
+    args.push(JSON.stringify(activeRunningMetadata) ?? 'undefined');
+  if (runningSubagents !== undefined) args.push(JSON.stringify(runningSubagents));
   return `(function(){var a=window.${GLOBAL};if(!a)return {ok:false,reason:'not-installed'};try{a.__sentAt=Date.now();}catch(e){}return {ok:true,stats:a.refresh(${args.join(',')}),topmost:a.topmost(),topmostDiag:(function(){try{return a.topmostDiag();}catch(e){return {available:false,error:'collector-threw'};}})()};})()`;
 }
 

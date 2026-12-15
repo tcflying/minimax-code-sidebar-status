@@ -15,6 +15,7 @@
 // it. No CDP connection, no live host, no real database.
 
 import fs from 'node:fs';
+import { makeDom } from './testlib/fake-dom.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -501,89 +502,12 @@ console.log('\n=== 7. 泄漏上限（丢掉终止事件的兜底）+ 丢弃必�
 // Summary bar: cloud running is MERGED into the existing running count, so
 // this runs the real ensureSummary/updateSummary against a minimal fake DOM.
 // ---------------------------------------------------------------------------
-function el(tag) {
-  const n = {
-    tagName: String(tag).toUpperCase(),
-    children: [],
-    attrs: {},
-    style: {},
-    textContent: '',
-    parentElement: null,
-    get firstElementChild() {
-      return this.children[0] || null;
-    },
-    get nextSibling() {
-      if (!this.parentElement) return null;
-      const i = this.parentElement.children.indexOf(this);
-      return this.parentElement.children[i + 1] || null;
-    },
-    appendChild(c) {
-      c.parentElement = this;
-      this.children.push(c);
-      return c;
-    },
-    insertBefore(c, ref) {
-      c.parentElement = this;
-      const i = ref ? this.children.indexOf(ref) : -1;
-      if (i < 0) this.children.push(c);
-      else this.children.splice(i, 0, c);
-      return c;
-    },
-    remove() {
-      if (!this.parentElement) return;
-      const i = this.parentElement.children.indexOf(this);
-      if (i >= 0) this.parentElement.children.splice(i, 1);
-      this.parentElement = null;
-    },
-    setAttribute(k, v) {
-      this.attrs[k] = String(v);
-    },
-    getAttribute(k) {
-      return k in this.attrs ? this.attrs[k] : null;
-    },
-    querySelector(sel) {
-      if (sel === 'b') return walk(this, (x) => x.tagName === 'B');
-      const m = /^\[([^\]=]+)\]$/.exec(sel);
-      if (m) return walk(this, (x) => m[1] in x.attrs);
-      return null;
-    },
-  };
-  return n;
-}
-function walk(root, pred) {
-  for (const c of root.children) {
-    if (pred(c)) return c;
-    const r = walk(c, pred);
-    if (r) return r;
-  }
-  return null;
-}
 function makeSummaryDom() {
-  const sec = el('div');
-  sec.setAttribute('data-pinned-section', '1');
-  const header = el('div');
-  sec.appendChild(header);
-  const document = {
-    root: sec,
-    createElement: (t) => el(t),
-    createTextNode: (t) => {
-      const n = el('#text');
-      n.textContent = String(t);
-      return n;
-    },
-    getElementById(id) {
-      return walk(sec, (x) => x.id === id || x.attrs.id === id);
-    },
-    querySelector(sel) {
-      const m = /^\[([^\]=]+)\]$/.exec(sel);
-      // The pinned section is the ROOT here, so it has to be tested directly;
-      // walk() only descends into children.
-      if (m && m[1] in sec.attrs) return sec;
-      if (m) return walk(sec, (x) => m[1] in x.attrs);
-      return null;
-    },
-  };
-  return { document, sec, header };
+  const { document, root, el } = makeDom();
+  const header = el('header');
+  const sec = el('div', { 'data-pinned-section': '1' }, [header]);
+  root.appendChild(sec);
+  return { document, sec };
 }
 function makeSummary(doc) {
   const factory = new Function('document', 'SUMMARY_ID', SUMMARY_BLOCK + '\nreturn { updateSummary, ensureSummary };');
@@ -592,7 +516,7 @@ function makeSummary(doc) {
 
 console.log('\n=== 8. 汇总条：云端 running 合并进"运行中" ===');
 {
-  const { document, sec, header } = makeSummaryDom();
+  const { document, sec } = makeSummaryDom();
   const s = makeSummary(document);
 
   s.updateSummary(0, 0);
@@ -607,10 +531,9 @@ console.log('\n=== 8. 汇总条：云端 running 合并进"运行中" ===');
     `got=${bar.querySelector('b').textContent}`);
   check('只要有云端 running 汇总条就不该被隐藏', bar.getAttribute('data-mmx-empty') === '0');
   check('running 段文案仍是"个运行中"（没有为云端新开一段）',
-    bar.children[1].children[1] && bar.children[1].children[1].textContent === ' 个运行中');
-  check('汇总条没有多出第三个分段', bar.children.length === 3, `segments=${bar.children.length}`);
-
-  const seg = bar.querySelector('[data-mmx-wait]');
+    bar.children[1].textContent === '2 个运行中');
+  const agents = bar.querySelector('[data-mmx-subagents]');
+  check('云端没有独立分段，子代理默认归零', bar.children.length === 4 && agents?.querySelector('b')?.textContent === '0');
   s.updateSummary(2, 0);
   check('running>0 时 waiting 段仍隐藏', document.getElementById('mmx-running-summary')
     .querySelector('[data-mmx-wait]').style.display === 'none');
@@ -621,14 +544,13 @@ console.log('\n=== 8. 汇总条：云端 running 合并进"运行中" ===');
   check('waiting 数字正确', bar.querySelector('[data-mmx-wait]').querySelector('b').textContent === '3');
   check('waiting>0 时 waiting 段显示', bar.querySelector('[data-mmx-wait]').style.display === '');
 
-  s.updateSummary(0, 0);
-  bar = document.getElementById('mmx-running-summary');
-  check('回到 0/0 时重新标记为 empty', bar.getAttribute('data-mmx-empty') === '1');
-
-  check('汇总条插在 header 之后、列表之前', sec.children[1] === bar && bar.parentElement === sec);
-  check('汇总条不是 header 本身', header !== bar);
+  s.updateSummary(0, 0, 5);
+  check('仅有子代理运行也显示汇总条', bar.getAttribute('data-mmx-empty') === '0'
+    && bar.querySelector('[data-mmx-subagents]')?.querySelector('b')?.textContent === '5');
+  s.updateSummary(0, 0, 0);
+  check('三项归零时重新标记为 empty', bar.getAttribute('data-mmx-empty') === '1');
+  check('汇总条在普通置顶标题之前', bar.nextSibling === sec);
   check('重复调用复用同一个节点而不是新建', s.ensureSummary() === bar);
-  void seg;
 }
 
 // ---------------------------------------------------------------------------
@@ -647,12 +569,7 @@ console.log('\n=== 9. 页面接线：源码层回归锁 ===');
     /if \(bucket === 'running'\) stats\.runningOnScreen\+\+;\s*if \(bucket === 'waiting'\)/.test(pageSrc));
   check('云端 running 确实并入同一个 running 计数',
     pageSrc.includes('if (fromCloud) stats.cloudOnScreen++;'));
-  check('汇总条签名仍是两个参数（没有第三段）',
-    /function updateSummary\(runningOnScreen, waitingOnScreen\)/.test(pageSrc));
-  check('调用点仍只传 running/waiting 两个实参',
-    pageSrc.includes('updateSummary(stats.runningOnScreen, stats.waitingOnScreen)'));
-  check('data-mmx-empty 仍由合并后的 n 与 w 共同决定',
-    pageSrc.includes("bar.setAttribute('data-mmx-empty', n === 0 && w === 0 ? '1' : '0')"));
+
   check('挂载时就订阅（在第一次 apply 之前）',
     pageSrc.indexOf('var cloudSub = subscribeCloud();') < pageSrc.indexOf('var initial = apply();'));
   // apply() is *defined* above the subscribe call site but *invoked* below it,

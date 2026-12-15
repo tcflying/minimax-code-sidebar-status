@@ -471,7 +471,7 @@ function buildExpr(cfg) {
     summaryId: 'mmx-running-summary', offsetX: 4, intervalMs: 3000, scope: '', showDone: false,
     collapseOnStart: true, reorder: true,
     activeBg: 'light-dark(#d7e9ff,#25456b)', activeBgHover: 'light-dark(#cce3ff,#2b507b)',
-    activeBar: 'light-dark(#2876d9,#75b6ff)', status: {}, activeRunningMetadata: [], sentAt: 0, ...cfg };
+    activeBar: 'light-dark(#2876d9,#75b6ff)', status: {}, activeRunningMetadata: [], sentAt: 0, runningSubagents: 0, ...cfg };
   return '(' + PAGE_FN_SRC + ')(' + JSON.stringify(full) + ')';
 }
 

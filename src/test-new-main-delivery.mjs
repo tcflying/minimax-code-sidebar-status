@@ -23,6 +23,7 @@
 // file only proves that the daemon hands it the right thing and honours the
 // receipt it gets back.
 
+import { runInNewContext } from 'node:vm';
 import fs from 'node:fs';
 import { createNewMainFeed, createRefreshLoop } from './daemon.mjs';
 import { buildRefreshExpression } from './lib/page-script.mjs';
@@ -89,26 +90,8 @@ function refreshArgs(expr) {
   const start = expr.indexOf(marker) + marker.length;
   const end = expr.indexOf('),topmost:', start);
   if (start < marker.length || end < 0) return null;
-  const raw = expr.slice(start, end);
-  const args = [];
-  let depth = 0;
-  let cur = '';
-  for (const ch of raw) {
-    if (ch === '{' || ch === '[') {
-      depth++;
-      cur += ch;
-    } else if (ch === '}' || ch === ']') {
-      depth--;
-      cur += ch;
-      if (depth === 0) {
-        args.push(JSON.parse(cur));
-        cur = '';
-      }
-    } else if (depth > 0) {
-      cur += ch;
-    }
-  }
-  return args;
+  // 保留数字和 undefined 占位，只执行本测试生成的参数列表。
+  return runInNewContext('[' + expr.slice(start, end) + ']');
 }
 
 /** The cfg object of a bootstrap expression. */
@@ -513,8 +496,8 @@ console.log('\n=== 10. 重新注入也要重送未回执的新会话 ===');
   const loop = createRefreshLoop({
     getSession: () => session,
     setSession: () => {},
-    db: fakeDb({ rows: [a] }),
-    bootstrapConfig: {},
+    db: { ...fakeDb({ rows: [a] }), runningSubagents: 7 },
+    bootstrapConfig: { runningSubagents: 1 },
     feed,
     log: () => {},
     autoStart: false,
@@ -535,6 +518,10 @@ console.log('\n=== 10. 重新注入也要重送未回执的新会话 ===');
     !!cfg && cfg.newMainSessions.candidates.length === 1 &&
     cfg.newMainSessions.candidates[0].id === 'mvs_reboot01');
   check('10.4 没有回执就还留在 pending', feed.snapshot().pending.length === 1);
+  check('10.5 重注入用本轮子代理数覆盖旧值', cfg?.runningSubagents === 7);
+  const args = refreshArgs(session.sent[0]);
+  check('10.6 活跃元数据为空时第四参仍是子代理数',
+    args.length === 4 && args[1]?.candidates?.length === 1 && args[2] == null && args[3] === 7);
   loop.stop();
 }
 
@@ -555,6 +542,9 @@ console.log('\n=== 11. 没有 feed 的老用法完全不受影响 ===');
   const args = refreshArgs(session.sent[0]);
   check('11.1 老 stub 也能刷新', session.sent.length === 1);
   check('11.2 表达式只有一个参数', args.length === 1);
+  const zero = refreshArgs(buildRefreshExpression({}, undefined, undefined, 0));
+  check('11.3 无新会话和活跃元数据时第四参仍能传 0',
+    zero.length === 4 && zero[1] == null && zero[2] == null && zero[3] === 0);
   loop.stop();
 }
 
@@ -582,6 +572,7 @@ console.log('\n=== 12. 初始 bootstrap 不伪新读：沿用播种包 ===');
     bootPacket.observedAtMs === T0 + 2000, `observedAtMs=${bootPacket.observedAtMs}`);
   check('12.5 取包不推进 sequence', feed.payload().sequence === 1);
   check('12.6 取包不推进观测时刻', feed.payload().observedAtMs === T0 + 2000);
+  check('12.7 初始注入读取子代理数', /runningSubagents:\s*db\.runningSubagents/.test(mainSrc));
 }
 
 // ---------------------------------------------------------------------------
