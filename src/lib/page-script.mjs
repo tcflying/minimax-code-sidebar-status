@@ -63,9 +63,11 @@ function __mmxStatusMain(cfg) {
     // The selected button carries the bare class, without its hover variant.
     var selectedButton = 'button.bg-bg_interaction_tertiary_hover'
       + ':not([class*="hover:bg-bg_interaction_tertiary_hover"])';
-    // Only solid hex overrides have a known backdrop. Pick the higher WCAG contrast once.
+    // Resolve each theme's solid hex separately. Translucent overrides keep the theme ink.
     function activeInk(bg) {
       var hex = String(bg).trim();
+      var pair = /^light-dark\((#[a-f0-9]{6}),(#[a-f0-9]{6})\)$/i.exec(hex);
+      if (pair) return 'light-dark(' + activeInk(pair[1]) + ',' + activeInk(pair[2]) + ')';
       if (!/^#(?:[a-f0-9]{3}|[a-f0-9]{6})$/i.test(hex)) return null;
       if (hex.length === 4) hex = hex.replace(/[a-f0-9]/gi, '$&$&');
       var rgb = hex.slice(1).match(/../g).map(function (pair) {
@@ -80,9 +82,19 @@ function __mmxStatusMain(cfg) {
       var normal = '[data-session-id] ' + selectedButton + pseudo;
       var pinned = '#mmx-super-pins .mmx-super-active' + pseudo;
       var text = ink || 'var(--mmx-ink)';
+      // Follow the title's contrast choice for each theme. Translucent backgrounds inherit the host palette.
+      function marker(bright, dark) {
+        return ink ? ink.replace('#fff', bright).replace('#000', dark) : 'inherit';
+      }
       return normal + ',' + pinned + '{--mmx-title:' + text + ';color:' + text + '}'
         + normal + ' ~ [data-mmx-super-toggle],' + pinned + ' [data-mmx-super-toggle]'
-        + '{color:' + (ink || 'light-dark(#4676b6,#94bdf5)') + '}';
+        + '{color:' + (ink || 'light-dark(#4676b6,#94bdf5)') + '}'
+        + normal + ':has(span.flex-1.truncate):focus-visible,' + normal + ' ~ [data-mmx-super-toggle]:focus-visible,'
+        + pinned + ' button:focus-visible{outline-color:' + (ink ? 'currentColor' : 'var(--mmx-active-bar)') + '}'
+        + '[data-session-id]:has(' + selectedButton + pseudo + ') > [' + MARK + '],' + pinned
+        + '{--mmx-run:' + marker('#6fffe3', '#004840') + ';--mmx-wait:' + marker('#ffdf73', '#673800')
+        + ';--mmx-error:' + marker('#ffb5c2', '#8c1134') + ';--mmx-paused:' + marker('#e4d4ff', '#491b77')
+        + ';--mmx-done:' + marker('#d7e0ee', '#39445a') + '}';
     }
     style = document.createElement('style');
     style.id = cfg.styleId;
@@ -174,7 +186,7 @@ function __mmxStatusMain(cfg) {
       '  color:var(--mmx-wait-text);',
       '}',
       '[data-mmx-pinned-collapse]{background:var(--mmx-mist);color:var(--mmx-heading);box-shadow:inset 0 0 0 1px var(--mmx-edge)}',
-      '[data-mmx-pinned-collapse]:hover{background:var(--mmx-active-bg)}',
+      '[data-mmx-pinned-collapse]:hover{background:light-dark(#d7e9ff,#25456b)}',
 
       // ---- selected (active) session row background override ----
       '[data-session-id] ' + selectedButton + '{',
@@ -6272,8 +6284,8 @@ export function buildBootstrapExpression(cfg) {
     // sets display:flex; it only moves nodes.
     reorder: true,
     // Shared defaults for host and super-pinned selections. CLI overrides still win.
-    activeBg: 'light-dark(#d7e9ff,#25456b)',
-    activeBgHover: 'light-dark(#cce3ff,#2b507b)',
+    activeBg: 'light-dark(#5b21b6,#c4b5fd)',
+    activeBgHover: 'light-dark(#4c1d95,#d8b4fe)',
     activeBar: 'light-dark(#2876d9,#75b6ff)',
     status: {},
     // 活跃运行元数据（daemon 下发的 { id, activeRunningSequence, activeRunningSinceMs,

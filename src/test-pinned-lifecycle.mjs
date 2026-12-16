@@ -52,6 +52,7 @@
 //   MMX_MUTATE=<id> node test-pinned-lifecycle.mjs   # expected: FAILED
 
 import fs from 'node:fs';
+import { buildBootstrapExpression } from './lib/page-script.mjs';
 import { makeDom } from './testlib/fake-dom.mjs';
 
 const MUT = process.env.MMX_MUTATE || '';
@@ -783,7 +784,8 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
       activeBar: 'rgba(0, 148, 252, 0.90)', status: statusMap, ...cfgExtra };
     const factory = new Function('window', 'document', 'MutationObserver',
       'requestAnimationFrame', 'cancelAnimationFrame', 'getComputedStyle', 'localStorage', 'CSS', 'Date',
-      'return (' + PAGE_FN_SRC + ')(' + JSON.stringify(cfg) + ');');
+      cfgExtra === null ? 'return ' + buildBootstrapExpression({ status: statusMap })
+        : 'return (' + PAGE_FN_SRC + ')(' + JSON.stringify(cfg) + ');');
     const result = factory(win, dom.document, FakeMO, win.requestAnimationFrame,
       win.cancelAnimationFrame, () => ({ position: 'relative' }), win.localStorage,
       { escape: (x) => String(x) }, clock || Date);
@@ -915,6 +917,47 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
     const style = dom.getElementById('mmx-status-style');
     check('8.7 前置：自有样式表挂上了', !!style, 'style=' + !!style);
     const css = String(style ? style.textContent : '');
+    // 用生产默认配置生成样式，避免 boot 的模拟 rgba 覆盖主题色。
+    const defaults = boot({}, [], null).dom.getElementById('mmx-status-style').textContent;
+    const vars = new Map(Array.from(defaults.matchAll(/(--mmx-[\w-]+):\s*([^;}]+)/g), m => [m[1], m[2]]));
+    const rules = defaults.split('}').map(rule => rule.trim().split('{'));
+    const luminance = rgb => rgb.reduce((sum, c, j) => {
+      const x = c / 255;
+      return sum + [0.2126, 0.7152, 0.0722][j] * (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
+    }, 0);
+    for (const [i, theme] of ['浅色', '深色'].entries()) {
+      const base = i ? 24 : 255;
+      const rgb = value => {
+        const resolved = value.replace(/var\((--mmx-[\w-]+)\)/g, (_, key) => vars.get(key));
+        const colors = resolved.match(/#[\da-f]+|rgba\([^)]+\)/gi) || [];
+        const color = colors[i] || colors[0] || '';
+        if (color.startsWith('#')) return color.slice(1).match(color.length === 4 ? /./g : /../g)
+          .map(pair => parseInt(pair.padEnd(2, pair), 16));
+        const [r, g, b, a] = color.slice(5, -1).split(',').map(Number);
+        return [r, g, b].map(c => c * a + base * (1 - a));
+      };
+      for (const hover of [false, true]) {
+        const label = '8.7 ' + theme + '选中' + (hover ? '悬停' : '常态');
+        const bg = luminance(rgb(vars.get(hover ? '--mmx-active-bg-hover' : '--mmx-active-bg')));
+        const contrast = (name, other, min) => {
+          const y = luminance(other);
+          const ratio = (Math.max(bg, y) + 0.05) / (Math.min(bg, y) + 0.05);
+          check(label + '与' + name + '对比度至少 ' + min + ':1', ratio >= min, ratio.toFixed(2));
+        };
+        contrast('普通底色', [base, base, base], 3);
+        contrast('运行底色', rgb(vars.get('--mmx-run-bg')), 3);
+        for (const [selector, prop] of [['[data-session-id] button.bg-bg_interaction_tertiary_hover', '--mmx-title'],
+          ['#mmx-super-pins .mmx-super-active', 'color']]) {
+          let ink = 'var(--mmx-ink)';
+          for (const [targets, body] of rules) {
+            if (targets.split(',').some(s => s.trim().startsWith(selector) && !s.includes('data-mmx-super-toggle')
+              && (hover || !s.trim().endsWith(':hover'))))
+              ink = body?.split(';').map(d => d.trim()).find(d => d.startsWith(prop + ':'))?.slice(prop.length + 1) || ink;
+          }
+          contrast(selector + ' 标题', rgb(ink), 4.5);
+        }
+      }
+    }
     const custom = { activeBg: '#123456', activeBgHover: '#234567', activeBar: '#345678' };
     const customCss = boot({}, [], custom).dom.getElementById('mmx-status-style').textContent;
     // 普通标题取 --mmx-title，超级置顶继承 color。悬停需按自己的底色选字色。
