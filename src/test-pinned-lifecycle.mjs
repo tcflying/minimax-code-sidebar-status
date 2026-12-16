@@ -946,6 +946,8 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
         };
         contrast('普通底色', [base, base, base], 3);
         contrast('运行底色', rgb(vars.get('--mmx-run-bg')), 3);
+        contrast('等待底色', rgb(vars.get('--mmx-wait-bg')), 3);
+        contrast('选中左条', rgb(vars.get('--mmx-active-bar')), 3);
         for (const [selector, prop] of [['[data-session-id] button.bg-bg_interaction_tertiary_hover', '--mmx-title'],
           ['#mmx-super-pins .mmx-super-active', 'color']]) {
           let ink = 'var(--mmx-ink)';

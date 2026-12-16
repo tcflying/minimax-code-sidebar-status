@@ -88,9 +88,9 @@ function __mmxStatusMain(cfg) {
       }
       return normal + ',' + pinned + '{--mmx-title:' + text + ';color:' + text + '}'
         + normal + ' ~ [data-mmx-super-toggle],' + pinned + ' [data-mmx-super-toggle]'
-        + '{color:' + (ink || 'light-dark(#4676b6,#94bdf5)') + '}'
+        + '{color:' + (ink || 'light-dark(#405594,#b4c4ff)') + '}'
         + normal + ':has(span.flex-1.truncate):focus-visible,' + normal + ' ~ [data-mmx-super-toggle]:focus-visible,'
-        + pinned + ' button:focus-visible{outline-color:' + (ink ? 'currentColor' : 'var(--mmx-active-bar)') + '}'
+        + pinned + ' button:focus-visible{outline-color:' + (ink ? 'currentColor' : 'var(--mmx-heading)') + '}'
         + '[data-session-id]:has(' + selectedButton + pseudo + ') > [' + MARK + '],' + pinned
         + '{--mmx-run:' + marker('#6fffe3', '#004840') + ';--mmx-wait:' + marker('#ffdf73', '#673800')
         + ';--mmx-error:' + marker('#ffb5c2', '#8c1134') + ';--mmx-paused:' + marker('#e4d4ff', '#491b77')
@@ -163,30 +163,31 @@ function __mmxStatusMain(cfg) {
 
       // ---- running summary and pinned-list control ----
       '#' + SUMMARY_ID + '{',
-      '  display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;',
-      '  min-height:23px;flex:none;margin:0 0 3px 6px;padding:4px 7px;box-sizing:border-box;',
+      '  display:flex;align-items:center;flex-wrap:wrap;gap:2px 5px;',
+      '  min-height:32px;flex:none;margin:0 0 3px 6px;padding:5px 7px;box-sizing:border-box;',
       '  border-radius:7px;',
-      '  background:light-dark(rgba(15,159,143,.08),rgba(44,193,174,.12));',
-      '  box-shadow:inset 0 0 0 1px rgba(20,155,142,.19);',
-      '  color:var(--mmx-run-text);font-size:11px;font-weight:600;line-height:15px;',
+      '  background:light-dark(#e2f5ef,#153936);',
+      '  box-shadow:inset 0 0 0 1px light-dark(#afdace,#34635c);',
+      '  color:var(--mmx-run-text);font-size:14px;font-weight:600;line-height:22px;',
       '  pointer-events:none;white-space:normal;overflow-wrap:anywhere;',
       '}',
       '#' + SUMMARY_ID + ' span{white-space:nowrap;}',
       '#' + SUMMARY_ID + '[data-mmx-empty="1"]{ display:none; }',
       '#' + SUMMARY_ID + ' i{',
-      '  width:3px;height:13px;border-radius:2px;flex:none;',
+      '  width:3px;height:16px;border-radius:2px;flex:none;',
       '  background:var(--mmx-run);animation:__mmxBlink 1.2s ease-in-out infinite;',
       '}',
       '@keyframes __mmxBlink{0%,100%{opacity:1}50%{opacity:.72}}',
-      '#' + SUMMARY_ID + ' b{ font-weight:700; }',
+      '#' + SUMMARY_ID + ' b{ font-size:16px;font-weight:700;font-variant-numeric:tabular-nums; }',
       '#' + SUMMARY_ID + ' [data-mmx-subagents],#' + SUMMARY_ID + ' [data-mmx-wait]{',
-      '  padding-left:6px;border-left:1px solid currentColor;',
+      '  padding-left:5px;border-left:1px solid light-dark(#85b5ac,#59857f);',
       '}',
+      '#' + SUMMARY_ID + ' [data-mmx-subagents]{color:var(--mmx-heading)}',
       '#' + SUMMARY_ID + ' [data-mmx-wait]{',
       '  color:var(--mmx-wait-text);',
       '}',
       '[data-mmx-pinned-collapse]{background:var(--mmx-mist);color:var(--mmx-heading);box-shadow:inset 0 0 0 1px var(--mmx-edge)}',
-      '[data-mmx-pinned-collapse]:hover{background:light-dark(#d7e9ff,#25456b)}',
+      '[data-mmx-pinned-collapse]:hover{background:light-dark(#dce4f7,#32405c)}',
 
       // ---- selected (active) session row background override ----
       '[data-session-id] ' + selectedButton + '{',
@@ -213,8 +214,11 @@ function __mmxStatusMain(cfg) {
       '[data-mmx-drop="after"]::after{bottom:0}',
       '#mmx-super-pins .mmx-super-running{background:var(--mmx-run-bg);color:var(--mmx-run-text)}',
       '#mmx-super-pins .mmx-super-waiting{background:var(--mmx-wait-bg);color:var(--mmx-wait-text)}',
-      '#mmx-super-pins [data-mmx-super-id]:hover,[data-mmx-super-toggle]:hover,[data-session-id] button:has(span.flex-1.truncate):hover{background-color:var(--mmx-hover)}',
-      '#mmx-super-pins button:focus-visible,[data-mmx-super-toggle]:focus-visible,[data-mmx-pinned-collapse]:focus-visible,[data-session-id] button:has(span.flex-1.truncate):focus-visible{outline:2px solid var(--mmx-active-bar);outline-offset:-2px}',
+      '[data-mmx-super-toggle]:hover,#mmx-super-pins [data-mmx-super-toggle]:hover{background-color:color-mix(in srgb,currentColor 14%,transparent)}',
+      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="running"]),.mmx-super-running{--mmx-hover:light-dark(#ace1d0,#19534b)}',
+      '[data-session-id]:has(> [' + MARK + '][data-mmx-bucket="waiting"]),.mmx-super-waiting{--mmx-hover:light-dark(#ffdc99,#604721)}',
+      '#mmx-super-pins [data-mmx-super-id]:hover,[data-session-id] button:has(span.flex-1.truncate):hover{background-color:var(--mmx-hover)}',
+      '#mmx-super-pins button:focus-visible,[data-mmx-super-toggle]:focus-visible,[data-mmx-pinned-collapse]:focus-visible,[data-session-id] button:has(span.flex-1.truncate):focus-visible{outline:2px solid var(--mmx-heading);outline-offset:-2px}',
       '#mmx-super-pins .mmx-super-active{background:var(--mmx-active-bg);box-shadow:inset 3px 0 var(--mmx-active-bar);color:var(--mmx-ink)}',
       '#mmx-super-pins .mmx-super-active:hover{background:var(--mmx-active-bg-hover)}',
       '[data-mmx-super-id]{position:relative}',
@@ -222,7 +226,7 @@ function __mmxStatusMain(cfg) {
       '.mmx-super-running{--super-color:var(--mmx-run)}.mmx-super-waiting{--super-color:var(--mmx-wait)}',
       '.mmx-super-running::before,.mmx-super-waiting::before{height:22px;width:4px}',
       '.mmx-super-error{--super-color:var(--mmx-error)}.mmx-super-paused{--super-color:var(--mmx-paused)}.mmx-super-done{--super-color:var(--mmx-done)}',
-      '[data-mmx-super-toggle],#mmx-super-pins [data-mmx-super-toggle]{display:grid;place-items:center;flex:none;width:28px;padding:0;color:light-dark(#4676b6,#94bdf5)}',
+      '[data-mmx-super-toggle],#mmx-super-pins [data-mmx-super-toggle]{display:grid;place-items:center;flex:none;width:28px;padding:0;color:light-dark(#405594,#b4c4ff)}',
       '[data-pinned-section] [data-mmx-super-toggle]{position:absolute;left:7px;top:0;z-index:2;opacity:0;pointer-events:none}',
       '[data-pinned-section] :is(:hover,:focus-within)>[data-mmx-super-toggle]{opacity:1;pointer-events:auto}',
       '[data-pinned-section] :is(:hover,:focus-within):has(>[data-mmx-super-toggle])>button:not([data-mmx-super-toggle]){padding-left:36px}',
@@ -232,15 +236,15 @@ function __mmxStatusMain(cfg) {
       'html.light :is([data-session-id],#mmx-super-pins,[data-mmx-super-toggle],[data-mmx-pinned-collapse],#' + SUMMARY_ID + '){color-scheme:light}',
       'html.dark :is([data-session-id],#mmx-super-pins,[data-mmx-super-toggle],[data-mmx-pinned-collapse],#' + SUMMARY_ID + '){color-scheme:dark}',
       ':root{',
-      '  --mmx-mist:light-dark(#eef5ff,#1c2a40);--mmx-edge:light-dark(#d1e2fa,#344968);',
-      '  --mmx-heading:light-dark(#244f87,#b2d1ff);--mmx-ink:light-dark(#20334c,#e4edfa);',
-      '  --mmx-hover:rgba(75,142,232,.09);',
-      '  --mmx-run:light-dark(#10877e,#50c9bb);--mmx-run-text:light-dark(#075953,#8ce0d5);',
-      '  --mmx-run-bg:light-dark(rgba(15,159,143,.22),rgba(44,193,174,.24));',
-      '  --mmx-wait:light-dark(#b77709,#eeb44c);--mmx-wait-text:light-dark(#875300,#ffd183);',
-      '  --mmx-wait-bg:rgba(224,151,24,.09);',
+      '  --mmx-mist:light-dark(#eef2fa,#202a3d);--mmx-edge:light-dark(#ccd6ea,#3d4b65);',
+      '  --mmx-heading:light-dark(#384e8b,#bdccff);--mmx-ink:light-dark(#25334b,#e5ebfa);',
+      '  --mmx-hover:light-dark(#e1e8f8,#303e59);',
+      '  --mmx-run:light-dark(#006456,#57dbc0);--mmx-run-text:light-dark(#075953,#8ce0d5);',
+      '  --mmx-run-bg:light-dark(#b9e9d9,#144740);',
+      '  --mmx-wait:light-dark(#8c5000,#ffd074);--mmx-wait-text:light-dark(#805000,#ffd183);',
+      '  --mmx-wait-bg:light-dark(#ffe5b1,#503b1b);',
       '  --mmx-paused:light-dark(#8262bf,#b9a0f2);--mmx-error:light-dark(#d74255,#ff8290);',
-      '  --mmx-done:light-dark(#8494a9,#8799b2);',
+      '  --mmx-done:light-dark(#687991,#96a7c2);',
       '  --mmx-active-bg: ' + cfg.activeBg + ';',
       '  --mmx-active-bg-hover: ' + cfg.activeBgHover + ';',
       '  --mmx-active-bar: ' + cfg.activeBar + ';',
@@ -6284,9 +6288,9 @@ export function buildBootstrapExpression(cfg) {
     // sets display:flex; it only moves nodes.
     reorder: true,
     // Shared defaults for host and super-pinned selections. CLI overrides still win.
-    activeBg: 'light-dark(#5b21b6,#c4b5fd)',
-    activeBgHover: 'light-dark(#4c1d95,#d8b4fe)',
-    activeBar: 'light-dark(#2876d9,#75b6ff)',
+    activeBg: 'light-dark(#374e94,#b7c9f8)',
+    activeBgHover: 'light-dark(#2d417e,#c9d7ff)',
+    activeBar: 'light-dark(#b6d5ff,#354d92)',
     status: {},
     // 活跃运行元数据（daemon 下发的 { id, activeRunningSequence, activeRunningSinceMs,
     // sortable } 数组）。缺省空数组，调用方显式给值时覆盖。

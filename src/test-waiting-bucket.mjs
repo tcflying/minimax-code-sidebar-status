@@ -320,22 +320,33 @@ check('stats 统计 waiting', pageSrc.includes('waitingOnScreen'));
 check('汇总条传入运行、等待和子代理数', /updateSummary\(stats\.runningOnScreen,\s*stats\.waitingOnScreen,\s*[^)]+\)/.test(pageSrc));
 check('汇总条有 waiting 段', pageSrc.includes('data-mmx-wait'));
 check('超级置顶运行行沿用普通运行底色和字色', pageSrc.includes('.mmx-super-running{background:var(--mmx-run-bg);color:var(--mmx-run-text)}'));
-check('等待行底色保持不变', pageSrc.includes('--mmx-wait-bg:rgba(224,151,24,.09)'));
-const runningBg = pageSrc.match(/--mmx-run-bg:light-dark\(rgba\(15,159,143,([.\d]+)\),rgba\(44,193,174,([.\d]+)\)\)/);
+check('超级置顶等待行沿用普通等待底色和字色', pageSrc.includes('.mmx-super-waiting{background:var(--mmx-wait-bg);color:var(--mmx-wait-text)}'));
+const summaryRule = suffix => pageSrc.split("'#' + SUMMARY_ID + '" + suffix + '{')[1]?.split('}')[0] || '';
+const summary = summaryRule('');
+const fontSize = rule => Number(rule.match(/font-size:\s*(\d+)px/)?.[1]);
+const labelSize = fontSize(summary);
+const countSize = fontSize(summaryRule(' b')) || labelSize;
+const lineHeight = Number(summary.match(/line-height:\s*(\d+)px/)?.[1]);
+check('汇总条标签 14px', labelSize === 14, labelSize + 'px');
+check('汇总条数字 16px', countSize === 16, countSize + 'px');
+check('汇总条行高大于数字字号', lineHeight > 16, lineHeight + 'px');
+check('汇总条按组换行', /flex-wrap:\s*wrap/.test(summary) && /white-space:\s*nowrap/.test(summaryRule(' span')));
 const palette = new Map(Array.from(pageSrc.matchAll(/--mmx-([a-z-]+):\s*light-dark\((#[\da-f]{6}),\s*(#[\da-f]{6})\)/gi),
   ([, key, light, dark]) => [key, [light.toLowerCase(), dark.toLowerCase()]]));
 for (const [i, theme] of ['浅色', '暗色'].entries()) {
-  const opacity = Number(runningBg?.[i + 1]);
-  check(theme + '运行底色强于原值', opacity > [0.065, 0.10][i] && opacity <= 1);
-  const channels = i ? [44, 193, 174] : [15, 159, 143];
-  const bg = channels.map(c => c * opacity + (i ? 24 : 255) * (1 - opacity));
-  const text = palette.get('run-text')?.[i].match(/[a-f\d]{2}/g).map(hex => parseInt(hex, 16));
-  const luminance = rgb => rgb.reduce((sum, c, j) => {
-    const x = c / 255;
+  const luminance = hex => hex?.match(/[a-f\d]{2}/gi).reduce((sum, pair, j) => {
+    const x = parseInt(pair, 16) / 255;
     return sum + [0.2126, 0.7152, 0.0722][j] * (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
   }, 0);
-  const [dark, light] = [luminance(bg), luminance(text || [])].sort((a, b) => a - b);
-  check(theme + '运行标题对比度至少 4.5:1', text && (light + 0.05) / (dark + 0.05) >= 4.5);
+  const contrast = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  const base = luminance(i ? '#181818' : '#ffffff');
+  for (const [key, name] of [['run', '运行'], ['wait', '等待']]) {
+    const bg = luminance(palette.get(key + '-bg')?.[i]);
+    const text = luminance(palette.get(key + '-text')?.[i]);
+    const ratio = contrast(bg, base);
+    check(theme + name + '实心底与普通底对比度至少 1.15:1', ratio >= 1.15, bg == null ? '缺少主题实心色' : ratio.toFixed(2));
+    if (bg != null) check(theme + name + '标题对比度至少 4.5:1', contrast(bg, text) >= 4.5, contrast(bg, text).toFixed(2));
+  }
   const colors = ['run', 'wait', 'paused', 'error', 'done'].map(key => palette.get(key)?.[i]);
   check(theme + '主题五种状态色均存在且互异', colors.every(Boolean) && new Set(colors).size === colors.length);
 }

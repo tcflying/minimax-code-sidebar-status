@@ -470,8 +470,8 @@ function buildExpr(cfg) {
   const full = { mark: 'data-mmx-dot', styleId: 'mmx-status-style', global: '__mmxStatus',
     summaryId: 'mmx-running-summary', offsetX: 4, intervalMs: 3000, scope: '', showDone: false,
     collapseOnStart: true, reorder: true,
-    activeBg: 'light-dark(#5b21b6,#c4b5fd)', activeBgHover: 'light-dark(#4c1d95,#d8b4fe)',
-    activeBar: 'light-dark(#2876d9,#75b6ff)', status: {}, activeRunningMetadata: [], sentAt: 0, runningSubagents: 0, ...cfg };
+    activeBg: 'light-dark(#374e94,#b7c9f8)', activeBgHover: 'light-dark(#2d417e,#c9d7ff)',
+    activeBar: 'light-dark(#b6d5ff,#354d92)', status: {}, activeRunningMetadata: [], sentAt: 0, runningSubagents: 0, ...cfg };
   return '(' + PAGE_FN_SRC + ')(' + JSON.stringify(full) + ')';
 }
 
