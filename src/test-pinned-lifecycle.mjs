@@ -621,6 +621,7 @@ console.log('\n=== 5. dispose 之后不再动页面 ===');
     'onPinnedMoreClick', 'onContextMenu', 'topmostTimers', 'clearTopmostItems', 'timer',
     'rafId', 'pending', 'MARK', 'SUMMARY_ID', 'PINNED_LESS_ID', 'cfg', 'touched', 'GLOBAL',
     'topmostDiagDispose', 'topmostWatch', 'stopTopmostWatch',
+    'navHidden', 'navGroup', 'navToggle', 'navAnchor',
     'var disposed = false;\nvar topmostGeneration = 7;\nvar api = {' + disposeSrc +
     '\nreturn { run: api.dispose, generation: function () { return topmostGeneration; } };'
   );
@@ -636,6 +637,17 @@ console.log('\n=== 5. dispose 之后不再动页面 ===');
   // of the teardown. The sentinel proves the right object travelled.
   const WATCH_SENTINEL = { obs: { tag: 'watch' }, stopped: false };
   const watchStops = [];
+  let navHiddenRemovals = 0;
+  let navToggleRemovals = 0;
+  let navAnchorRemovals = 0;
+  const navHidden = new Set([{
+    removeAttribute(name) { if (name === 'data-mmx-nav-hidden') navHiddenRemovals++; },
+  }]);
+  const navGroup = {};
+  const navToggle = { remove() { navToggleRemovals++; } };
+  const navAnchor = {
+    removeAttribute(name) { if (name === 'data-mmx-nav-anchor') navAnchorRemovals++; },
+  };
   const api = factory(window, document,
     () => { observers.push('cloud'); },
     { disconnect: () => observers.push('observer') },
@@ -647,8 +659,11 @@ console.log('\n=== 5. dispose 之后不再动页面 ===');
     { styleId: 'mmx-status-style' }, touched, '__mmxStatus',
     () => { diagDisposed++; },
     WATCH_SENTINEL,
-    (w) => { watchStops.push(w); });
+    (w) => { watchStops.push(w); },
+    navHidden, navGroup, navToggle, navAnchor);
   api.run();
+  check('5.1 dispose 清理导航行、折叠按钮和锚点',
+    navHiddenRemovals === 1 && navHidden.size === 0 && navToggleRemovals === 1 && navAnchorRemovals === 1);
   check('5.1 dispose 收掉了还在飞的菜单 watch（观察器不许活过 dispose）',
     watchStops.length === 1 && watchStops[0] === WATCH_SENTINEL, JSON.stringify(watchStops.length));
   check('5.1 dispose 使 toTopmost 代次失效（已派发的回调也作废）', api.generation() === 8,
@@ -903,6 +918,28 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
       `got=${JSON.stringify(bar.children[1].textContent)}`);
   }
 
+  {
+    const id = 'mvs_live';
+    const { rows, api } = boot({ [id]: 'running' }, [['pinned', id], ['list', id]]);
+    const selected = 'bg-bg_interaction_tertiary_hover';
+    const copies = [rows[id + '@list'], rows[id + '@pinned']];
+    for (const [bucket, agents] of [['running', 1], ['waiting', 1], [null, 0], ['error', 0]]) {
+      for (const active of [true, false]) {
+        const variant = active ? selected : 'hover:' + selected;
+        for (const row of copies) row.querySelector('button').setAttribute('class', variant);
+        api.refresh(bucket ? { [id]: bucket } : {}, [], [], agents);
+        for (const [index, row] of copies.entries()) {
+          const where = index === 0 ? 'list' : 'pinned';
+          const label = '8.6 ' + where + ' ' + (bucket || 'idle') + ' ' + variant;
+          const dot = row.querySelector(':scope > [data-mmx-dot]');
+          check(label + ' 随刷新更新状态', (dot?.getAttribute('data-mmx-bucket') ?? null) === bucket);
+          const classes = row.querySelector('button').classList;
+          check(label + ' 保留宿主选中语义', classes.contains(variant) && classes.contains(selected) === active);
+        }
+      }
+    }
+  }
+
   // ---- 8.7 dot 的 CSS：热区归属（F4 的旧口径，已被 8.11d 取代）----
   //
   // F4 当时把基础 dot 规则切成 pointer-events:auto + cursor:help，指望 dot 上
@@ -938,7 +975,10 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
       };
       for (const hover of [false, true]) {
         const label = '8.7 ' + theme + '选中' + (hover ? '悬停' : '常态');
-        const bg = luminance(rgb(vars.get(hover ? '--mmx-active-bg-hover' : '--mmx-active-bg')));
+        const activeRgb = rgb(vars.get(hover ? '--mmx-active-bg-hover' : '--mmx-active-bg'));
+        const [red, green, blue] = activeRgb;
+        check(label + '底色为红色系', red > green + 40 && red > blue + 40 && Math.abs(green - blue) <= 16, activeRgb.join(','));
+        const bg = luminance(activeRgb);
         const contrast = (name, other, min) => {
           const y = luminance(other);
           const ratio = (Math.max(bg, y) + 0.05) / (Math.min(bg, y) + 0.05);
@@ -958,6 +998,123 @@ console.log('\n=== 8. 状态点语义：aria / 图例 / 汇总去重 ===');
         }
       }
     }
+    const { dom: summaryDom } = boot({ mvs_run: 'running', mvs_wait: 'waiting', mvs_wait2: 'waiting' },
+      [['list', 'mvs_run'], ['pinned', 'mvs_wait'], ['list', 'mvs_wait2']], { runningSubagents: 3 });
+    for (const variable of ['--mmx-summary-text', '--mmx-run-bg', '--mmx-wait-bg']) {
+      check('8.7 ' + variable + ' 定义明暗两种主题色',
+        /^light-dark\(\s*#[\da-f]{6}\s*,\s*#[\da-f]{6}\s*\)$/i.test(vars.get(variable)?.trim() || ''));
+    }
+    const summary = summaryDom.getElementById('mmx-running-summary');
+    const segments = [
+      ['运行', [...(summary?.querySelectorAll('span') || [])].find(span => span.textContent.includes('个运行中')), '1'],
+      ['子代理', summary?.querySelector('[data-mmx-subagents]'), '3'],
+      ['等待', summary?.querySelector('[data-mmx-wait]'), '2'],
+    ];
+    const cssValue = (body, prop) => body?.match(new RegExp('(?:^|;)\\s*' + prop + '\\s*:\\s*([^;]+)'))?.[1].trim();
+    const selectors = rules.flatMap(([targets, body]) => {
+      let depth = 0;
+      const parts = targets.replace(/[(),]/g, token => {
+        if (token === '(') depth++;
+        if (token === ')') depth--;
+        return token === ',' && depth === 0 ? '\n' : token;
+      }).split('\n');
+      return parts.map(target => [target.trim(), body]);
+    });
+    const summaryRules = selectors.filter(([target]) => target.startsWith('#mmx-running-summary'));
+    const summaryValue = (node, prop) => {
+      const own = summaryRules.filter(([target]) => [...summaryDom.querySelectorAll(target)].includes(node));
+      return own.map(([, body]) => cssValue(body, prop)).filter(Boolean).at(-1)
+        || (node !== summary && summaryValue(node.parentElement, prop));
+    };
+    check('8.7 有状态时汇总可见', summary && summary.getAttribute('data-mmx-empty') !== '1');
+    for (const [kind, segment, expected] of segments) {
+      const count = segment?.querySelector('b');
+      const name = '8.7 汇总 ' + kind;
+      check(name + ' 显示正确计数', count?.textContent === expected && segment.style.display !== 'none');
+      check(name + ' 使用统一的红色变量', count && summaryValue(count, 'color')?.includes('var(--mmx-summary-text)'));
+      check(name + ' 计数为 15px 800', count && summaryValue(count, 'font-size') === '15px' && summaryValue(count, 'font-weight') === '800');
+    }
+    check('8.7 窄栏允许汇总分段换行', summary && (summaryValue(summary, 'flex-wrap') === 'wrap'
+      || /\bwrap\b/.test(summaryValue(summary, 'flex-flow') || '')));
+
+    const bg = body => cssValue(body, 'background-color') || cssValue(body, 'background') || '';
+    const negations = target => target.match(/:not\((?:[^()]|\([^()]*\))*\)/g) || [];
+    const excludes = (target, marker) => negations(target).some(part => part.includes(marker));
+    // Compare the emitted flat row rules: important, selector specificity, then source order.
+    const priority = ([target, body]) => {
+      const ids = target.match(/#[\w-]+/g)?.length || 0;
+      const states = target.match(/\[[^\]]+\]|\.[\w-]+|:(?!not\(|has\(|is\(|where\()[\w-]+/g)?.length || 0;
+      return Number(bg(body).includes('!important')) * 10000 + ids * 100 + states;
+    };
+    for (const superPin of [false, true]) {
+      const iconValues = [];
+      const name = superPin ? '超级置顶' : '普通和普通置顶';
+      for (const [bucket, color] of [['running', 'run'], ['waiting', 'wait']]) {
+        const statusMarker = superPin ? '.mmx-super-' + bucket : 'data-mmx-bucket="' + bucket + '"';
+        const active = superPin ? '.mmx-super-active' : 'button.bg-bg_interaction_tertiary_hover';
+        const selectedButton = target => target.replace(/:(?:has|not)\((?:[^()]|\([^()]*\))*\)/g, '')
+          .trim().split(/[>\s]+/).at(-1).includes(active);
+        const candidates = selectors.filter(([target]) => target.includes(statusMarker) && !excludes(target, statusMarker));
+        const rowRules = candidates.filter(([target]) => !target.includes('::') && (superPin || target.includes('[data-session-id]')));
+        const fill = body => bg(body).includes('var(--mmx-' + color + '-bg)');
+        check('8.7 ' + name + ' ' + bucket + ' 使用整行状态底色',
+          rowRules.some(([target, body]) => !target.includes(active) && !target.includes(':hover') && fill(body)));
+        const competing = selectors.filter(([target, body]) => !target.includes('::') && !excludes(target, statusMarker)
+          && (target.includes(active) || (target.includes(':hover') && (superPin
+            ? target.includes('[data-mmx-super-id]') : target.includes('[data-session-id]'))))
+          && /var\(--mmx-(?:active-bg|hover)/.test(bg(body)));
+        for (const hover of [false, true]) {
+          check('8.7 ' + name + ' ' + bucket + (hover ? ' 悬停' : '') + ' 选中保持状态底色',
+            rowRules.some(rule => {
+              const [target, body] = rule;
+              const conflicts = competing.filter(([other]) => hover || !other.includes(':hover'));
+              const transparentButton = !conflicts.some(([other]) => other.includes(active))
+                && rowRules.some(([button, declarations]) => selectedButton(button) && !excludes(button, active)
+                  && (hover || !button.includes(':hover')) && /^transparent(?:\s*!important)?$/.test(bg(declarations)));
+              return fill(body) && !excludes(target, active) && (hover || !target.includes(':hover'))
+                && (superPin || selectedButton(target) || transparentButton)
+                && conflicts.every(other => priority(rule) > priority(other)
+                  || (priority(rule) === priority(other) && selectors.indexOf(rule) > selectors.indexOf(other)));
+            }));
+        }
+        if (!superPin) {
+          const mavis = rowRules.filter(([target]) => target.includes('button.mavis-sidebar-item')
+            && !target.includes(active));
+          check('8.7 普通置顶 mavis 按钮 ' + bucket + ' 悬停保持状态底色',
+            mavis.some(([target, body]) => target.includes(':hover') && fill(body)));
+          check('8.7 普通置顶 mavis 按钮 ' + bucket + ' 为图标留出右侧空间',
+            mavis.some(([, body]) => Number.parseFloat(cssValue(body, 'padding-right')) > 0
+              || Number.parseFloat(cssValue(body, 'padding-inline-end')) > 0));
+        }
+        check('8.7 ' + name + ' ' + bucket + ' 选中叠加描边', selectors.some(([target, body]) => {
+          const stroke = cssValue(body, 'outline') || cssValue(body, 'border') || '';
+          const shadow = cssValue(body, 'box-shadow') || '';
+          return target.includes(active) && !target.includes('::') && !target.includes(':focus')
+            && !excludes(target, active) && !excludes(target, statusMarker)
+            && (/\b[1-9]\d*px\b/.test(stroke) || /(?:^|[\s,])0\s+0\s+0\s+[1-9]\d*px\b/.test(shadow));
+        }));
+        const icons = candidates.filter(([target]) => target.endsWith('::after')
+          && (superPin || /\[data-(?:session-id|mmx-dot)\]/.test(target)));
+        const icon = icons.flatMap(([, body]) => {
+          const content = cssValue(body, 'content')?.replace(/\s*!important$/, '').replace(/\s*\/\s*["'].*$/, '');
+          return content && !/^(?:none|normal|"\s*"|'\s*')$/i.test(content)
+            && cssValue(body, 'pointer-events') === 'none' && cssValue(body, 'right') ? [content] : [];
+        });
+        iconValues.push(icon);
+        check('8.7 ' + name + ' ' + bucket + ' 有靠右的非交互状态图标', icon.length > 0);
+        if (superPin) {
+          check('8.7 超级置顶 ' + bucket + ' 图标避开拖放伪元素', icons.every(([target]) => {
+            const subject = target.slice(target.indexOf(statusMarker) + statusMarker.length).replace(/\([^()]*\)/g, '');
+            return excludes(target, '[data-mmx-drop]') || /[>\s]+(?:button\b|[.\[])/.test(subject);
+          }));
+        }
+      }
+      check('8.7 ' + name + ' 运行与等待图标可区分', iconValues.every(values => values.length > 0)
+        && (iconValues[0].some(value => !iconValues[1].includes(value)) || iconValues[1].some(value => !iconValues[0].includes(value))));
+    }
+    const dropRule = rules.find(([target]) => target.includes('[data-mmx-drop]::after'))?.[1];
+    check('8.7 拖放指示线保留左右边距、细线与穿透点击', cssValue(dropRule, 'left') && cssValue(dropRule, 'right')
+      && cssValue(dropRule, 'height') === '2px' && cssValue(dropRule, 'pointer-events') === 'none');
     const custom = { activeBg: '#123456', activeBgHover: '#234567', activeBar: '#345678' };
     const customCss = boot({}, [], custom).dom.getElementById('mmx-status-style').textContent;
     // 普通标题取 --mmx-title，超级置顶继承 color。悬停需按自己的底色选字色。

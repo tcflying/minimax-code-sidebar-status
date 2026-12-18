@@ -162,6 +162,10 @@ function check(ids) {
   assert.deepEqual(items.map(n => n.getAttribute('data-mmx-super-id')), ids);
   assert.equal(document.querySelectorAll('[data-mmx-super-id]').length, ids.length);
   assert.equal(panel().querySelectorAll('[data-mmx-super-toggle]').length, ids.length);
+  for (const btn of panel().querySelectorAll('[data-mmx-super-toggle]')) {
+    assert.equal(btn.querySelector('svg'), null, 'panel remove button must not have svg');
+    assert.equal(btn.textContent, '取消');
+  }
   const hosts = new Map(list.children.map(n => [n.getAttribute('data-session-id'), n]));
   for (const [id, host] of hosts) {
     assert.equal(host.getAttribute('data-mmx-super-source'), ids.includes(id) ? id : null);
@@ -172,6 +176,7 @@ function check(ids) {
     const stars = document.querySelectorAll('[data-mmx-super-toggle="' + id + '"]');
     assert.equal(stars.length, 1, 'one star globally for ' + id);
     assert.ok(host.contains(stars[0]) && !stars[0].disabled, 'misplaced or disabled star for ' + id);
+    if (!host.hasAttribute('data-mmx-super-id')) assert.ok(stars[0].querySelector('svg'), 'ordinary star must keep svg for ' + id);
   }
 }
 function openPinMenu(id, fromSuper, source = list.querySelector('[data-session-id="' + id + '"]')) {
@@ -300,6 +305,32 @@ try {
     open(id);
   }
   assert.ok(storage.has(key));
+  {
+    const sourceButton = () => list.querySelector('[data-shortcut-session-target="a"]');
+    const liveRow = () => panel().querySelector('[data-mmx-super-id="a"]');
+    const original = liveRow();
+    const sourceClass = sourceButton().getAttribute('class');
+    const selected = 'bg-bg_interaction_tertiary_hover';
+    for (const [bucket, agents] of [['running', 1], ['waiting', 1], [null, 0], ['error', 0]]) {
+      for (const active of [false, true]) {
+        const variant = active ? selected : 'hover:' + selected;
+        sourceButton().setAttribute('class', sourceClass + ' ' + variant);
+        window.__mmxStatus.refresh(bucket ? { a: bucket } : {}, [], [], agents);
+        settle();
+        const label = (bucket || 'idle') + (active ? ' selected' : ' hover variant only');
+        const current = liveRow();
+        assert.ok(sourceButton().classList.contains(variant), label + ' keeps the host class');
+        assert.equal(current, original, label + ' keeps the same super pin');
+        assert.equal(current.classList.contains('mmx-super-active'), active, label);
+        for (const status of ['running', 'waiting', 'error']) {
+          assert.equal(current.classList.contains('mmx-super-' + status), status === bucket, label + ': ' + status);
+        }
+      }
+    }
+    sourceButton().setAttribute('class', sourceClass);
+    window.__mmxStatus.refresh({}, [], [], 0);
+    settle();
+  }
   contextMenu('a', 'title', false);
   contextMenu('a', 'title');
   contextMenu('a', 'star');
@@ -390,17 +421,40 @@ try {
   assert.ok(summary() === stableBar);
   assert.equal(cases.size, 384);
   const lost = list.querySelector('[data-session-id="c"]');
+  const beforeRemount = Object.fromEntries([...list.querySelectorAll('[data-session-id]')]
+    .map(n => [n.getAttribute('data-session-id'), n.querySelector('[data-mmx-dot]')?.getAttribute('data-mmx-bucket')])
+    .filter(([, bucket]) => bucket));
+  const checkLiveSummary = (phase, copies) => {
+    for (const bucket of ['running', 'waiting']) {
+      window.__mmxStatus.refresh({ c: bucket });
+      settle();
+      const bar = summary();
+      const live = panel().querySelector('[data-mmx-super-id="c"]');
+      const wait = bar.querySelector('[data-mmx-wait]');
+      const run = [...bar.querySelectorAll('span')].find(span => span.textContent.includes('个运行中'));
+      assert.equal(root.querySelectorAll('[data-session-id="c"]').length, copies, phase + ': host row copies');
+      assert.ok(live?.classList.contains('mmx-super-' + bucket), phase + ': visible super pin is ' + bucket);
+      assert.notEqual(bar.getAttribute('data-mmx-empty'), '1', phase + ': ' + bucket + ' summary is visible');
+      assert.equal(run?.querySelector('b')?.textContent, bucket === 'running' ? '1' : '0', phase + ': running count');
+      assert.equal(wait.querySelector('b').textContent, bucket === 'waiting' ? '1' : '0', phase + ': waiting count');
+      if (bucket === 'waiting') assert.notEqual(wait.style.display, 'none', phase + ': waiting segment is visible');
+    }
+  };
   lost.remove();
   settle();
   check(order);
   open('c');
+  checkLiveSummary('source absent', 0);
   const grouped = root.appendChild(row('c'));
   settle();
   open('c', grouped);
   list.appendChild(row('c'));
   settle();
   open('c');
+  checkLiveSummary('source remounted', 2);
   grouped.remove();
+  window.__mmxStatus.refresh(beforeRemount);
+  settle();
 
   // The pinned section disappears, but its sidebar and one grouped copy survive.
   const before = root.insertBefore(el('header'), summary());

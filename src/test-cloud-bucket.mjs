@@ -44,7 +44,7 @@ function sliceBlock(startAnchor, endAnchor) {
   return pageSrc.slice(a, b);
 }
 
-const CLOUD_BLOCK = sliceBlock('  // ---- cloud session accumulator', '  function apply() {');
+const CLOUD_BLOCK = sliceBlock('  // ---- cloud session accumulator', '  var superKey =');
 const SUMMARY_BLOCK = sliceBlock('  function ensureSummary() {', '  // Hoist running rows.');
 
 // The cloud block is written against the enclosing function's `disposed` flag

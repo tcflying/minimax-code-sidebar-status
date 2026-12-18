@@ -76,6 +76,7 @@ function __mmxStatusMain(cfg) {
       });
       return .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2] > Math.sqrt(.0525) - .05 ? '#000' : '#fff';
     }
+    var statusButton = 'button:has(span.flex-1.truncate),button.mavis-sidebar-item:has(>div.min-w-0.flex-1.transition-all)';
     var activeText = activeInk(cfg.activeBg), hoverText = activeInk(cfg.activeBgHover);
     function activeColors(pseudo, ink) {
       if (!activeText && !hoverText) return '';
@@ -141,7 +142,7 @@ function __mmxStatusMain(cfg) {
       '[' + MARK + '][data-mmx-bucket="error"]{ background:var(--mmx-error); width:8px;height:8px; }',
       '[' + MARK + '][data-mmx-bucket="done"]{ background:var(--mmx-done); }',
 
-      // One gently pulsing bar per live row. Leave the selected button's blue edge visible.
+      // One gently pulsing bar per live row.
       '[' + MARK + '][data-mmx-bucket="running"],[' + MARK + '][data-mmx-bucket="waiting"]{',
       '  width:4px;height:calc(100% - 6px);',
       '  top:3px;transform:none;',
@@ -153,13 +154,16 @@ function __mmxStatusMain(cfg) {
       '@keyframes __mmxBar{0%,100%{opacity:.78}50%{opacity:1}}',
 
       // Target the title itself so host wrappers, locks and stars keep their own colours.
-      '[data-session-id]:not(:has(' + selectedButton + ')):has(> [' + MARK + '][data-mmx-bucket="running"]){',
-      '  background-color:var(--mmx-run-bg);--mmx-title:var(--mmx-run-text);',
-      '}',
-      '[data-session-id]:not(:has(' + selectedButton + ')):has(> [' + MARK + '][data-mmx-bucket="waiting"]){',
-      '  background-color:var(--mmx-wait-bg);--mmx-title:var(--mmx-wait-text);',
-      '}',
       '[data-session-id] button span.flex-1.truncate{color:var(--mmx-title,var(--mmx-ink))!important}',
+
+      '[data-mmx-nav-hidden]{display:none!important}',
+      '[data-mmx-nav-anchor]{display:flex;align-items:center;gap:2px}',
+      '[data-mmx-nav-anchor]>:first-child{flex:1;min-width:0}',
+      '[data-mmx-nav-toggle]{flex:none;width:22px;height:22px;padding:0;border:0;border-radius:5px;background:transparent;color:inherit;cursor:pointer}',
+      '[data-mmx-nav-toggle]:hover{background:var(--mmx-hover)}',
+      '[data-mmx-nav-toggle]:focus-visible{outline:2px solid var(--mmx-active-bar)}',
+      '[data-mmx-nav-toggle]::before{content:"⌄"}',
+      '[data-mmx-nav-toggle][aria-expanded="true"]::before{content:"⌃"}',
 
       // ---- running summary and pinned-list control ----
       '#' + SUMMARY_ID + '{',
@@ -168,22 +172,19 @@ function __mmxStatusMain(cfg) {
       '  border-radius:7px;',
       '  background:light-dark(rgba(15,159,143,.08),rgba(44,193,174,.12));',
       '  box-shadow:inset 0 0 0 1px rgba(20,155,142,.19);',
-      '  color:var(--mmx-run-text);font-size:11px;font-weight:600;line-height:15px;',
+      '  color:var(--mmx-summary-text);font-size:15px;font-weight:800;line-height:18px;',
       '  pointer-events:none;white-space:normal;overflow-wrap:anywhere;',
       '}',
       '#' + SUMMARY_ID + ' span{white-space:nowrap;}',
+      '#' + SUMMARY_ID + ' b{font-weight:800}',
       '#' + SUMMARY_ID + '[data-mmx-empty="1"]{ display:none; }',
       '#' + SUMMARY_ID + ' i{',
       '  width:3px;height:13px;border-radius:2px;flex:none;',
       '  background:var(--mmx-run);animation:__mmxBlink 1.2s ease-in-out infinite;',
       '}',
       '@keyframes __mmxBlink{0%,100%{opacity:1}50%{opacity:.72}}',
-      '#' + SUMMARY_ID + ' b{ font-weight:700; }',
       '#' + SUMMARY_ID + ' [data-mmx-subagents],#' + SUMMARY_ID + ' [data-mmx-wait]{',
       '  padding-left:6px;border-left:1px solid currentColor;',
-      '}',
-      '#' + SUMMARY_ID + ' [data-mmx-wait]{',
-      '  color:var(--mmx-wait-text);',
       '}',
       '[data-mmx-pinned-collapse]{background:var(--mmx-mist);color:var(--mmx-heading);box-shadow:inset 0 0 0 1px var(--mmx-edge)}',
       '[data-mmx-pinned-collapse]:hover{background:light-dark(#d7e9ff,#25456b)}',
@@ -211,8 +212,6 @@ function __mmxStatusMain(cfg) {
       '[data-mmx-drop]::after{content:"";position:absolute;left:5px;right:5px;height:2px;border-radius:2px;background:light-dark(#1766df,#82bcff);pointer-events:none}',
       '[data-mmx-drop="before"]::after{top:0}',
       '[data-mmx-drop="after"]::after{bottom:0}',
-      '#mmx-super-pins .mmx-super-running{background:var(--mmx-run-bg);color:var(--mmx-run-text)}',
-      '#mmx-super-pins .mmx-super-waiting{background:var(--mmx-wait-bg);color:var(--mmx-wait-text)}',
       '#mmx-super-pins [data-mmx-super-id]:hover,[data-mmx-super-toggle]:hover,[data-session-id] button:has(span.flex-1.truncate):hover{background-color:var(--mmx-hover)}',
       '#mmx-super-pins button:focus-visible,[data-mmx-super-toggle]:focus-visible,[data-mmx-pinned-collapse]:focus-visible,[data-session-id] button:has(span.flex-1.truncate):focus-visible{outline:2px solid var(--mmx-active-bar);outline-offset:-2px}',
       '#mmx-super-pins .mmx-super-active{background:var(--mmx-active-bg);box-shadow:inset 3px 0 var(--mmx-active-bar);color:var(--mmx-ink)}',
@@ -223,11 +222,31 @@ function __mmxStatusMain(cfg) {
       '.mmx-super-running::before,.mmx-super-waiting::before{height:22px;width:4px}',
       '.mmx-super-error{--super-color:var(--mmx-error)}.mmx-super-paused{--super-color:var(--mmx-paused)}.mmx-super-done{--super-color:var(--mmx-done)}',
       '[data-mmx-super-toggle],#mmx-super-pins [data-mmx-super-toggle]{display:grid;place-items:center;flex:none;width:28px;padding:0;color:light-dark(#4676b6,#94bdf5)}',
+      '#mmx-super-pins [data-mmx-super-toggle]{position:absolute;right:0;top:0;opacity:0;pointer-events:none}',
+      '#mmx-super-pins [data-mmx-super-toggle]:focus-visible,#mmx-super-pins [data-mmx-super-fallback]:hover [data-mmx-super-toggle],#mmx-super-pins [data-mmx-super-fallback]:focus-within [data-mmx-super-toggle]{position:static;opacity:1;pointer-events:auto;display:flex;align-items:center;width:auto;padding:0 8px;font-size:12px;white-space:nowrap}',
       '[data-pinned-section] [data-mmx-super-toggle]{position:absolute;left:7px;top:0;z-index:2;opacity:0;pointer-events:none}',
       '[data-pinned-section] :is(:hover,:focus-within)>[data-mmx-super-toggle]{opacity:1;pointer-events:auto}',
       '[data-pinned-section] :is(:hover,:focus-within):has(>[data-mmx-super-toggle])>button:not([data-mmx-super-toggle]){padding-left:36px}',
       activeColors('', activeText),
       activeColors(':hover', hoverText),
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="running"]){background-color:var(--mmx-run-bg);--mmx-title:var(--mmx-run-text)}',
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="waiting"]){background-color:var(--mmx-wait-bg);--mmx-title:var(--mmx-wait-text)}',
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="running"]) ' + selectedButton + '{background-color:var(--mmx-run-bg)!important;--mmx-title:var(--mmx-run-text);color:var(--mmx-run-text)}',
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="running"]) :is(' + statusButton + '):hover,' +
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="running"]) ' + selectedButton + ':hover{background-color:var(--mmx-run-bg)!important;--mmx-title:var(--mmx-run-text);color:var(--mmx-run-text)}',
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="waiting"]) ' + selectedButton + '{background-color:var(--mmx-wait-bg)!important;--mmx-title:var(--mmx-wait-text);color:var(--mmx-wait-text)}',
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="waiting"]) :is(' + statusButton + '):hover,' +
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="waiting"]) ' + selectedButton + ':hover{background-color:var(--mmx-wait-bg)!important;--mmx-title:var(--mmx-wait-text);color:var(--mmx-wait-text)}',
+      '#mmx-super-pins [data-mmx-super-id].mmx-super-running{background-color:var(--mmx-run-bg);color:var(--mmx-run-text)}',
+      '#mmx-super-pins [data-mmx-super-id].mmx-super-waiting{background-color:var(--mmx-wait-bg);color:var(--mmx-wait-text)}',
+      '[data-session-id]:has(>[data-mmx-dot]:is([data-mmx-bucket="running"],[data-mmx-bucket="waiting"])) ' + selectedButton + ',#mmx-super-pins .mmx-super-active:is(.mmx-super-running,.mmx-super-waiting){box-shadow:inset 0 0 0 2px var(--mmx-active-status-ring)}',
+      '[data-session-id]:has(>[data-mmx-dot]:is([data-mmx-bucket="running"],[data-mmx-bucket="waiting"])) button.mavis-sidebar-item>div.min-w-0.flex-1.transition-all{color:var(--mmx-title)!important}',
+      // Put the super-pin icon on its title button so the row keeps its drop indicator.
+      '[data-session-id]:has(>[data-mmx-dot]:is([data-mmx-bucket="running"],[data-mmx-bucket="waiting"])) :is([data-shortcut-session-target],' + statusButton + '),#mmx-super-pins :is(.mmx-super-running,.mmx-super-waiting)>button:first-child{padding-right:26px}',
+      '[data-session-id]:has(>[data-mmx-dot]:is([data-mmx-bucket="running"],[data-mmx-bucket="waiting"]))>.absolute[class*="right-"]{margin-right:18px}',
+      '#mmx-super-pins :is(.mmx-super-running,.mmx-super-waiting)>button:first-child{position:relative}',
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="running"]):not([data-mmx-drop])::after,#mmx-super-pins .mmx-super-running>button:first-child::after{content:"▶" / "";position:absolute;right:5px;top:50%;transform:translateY(-50%);font:bold 16px/1 system-ui;color:var(--mmx-run-text);pointer-events:none}',
+      '[data-session-id]:has(>[data-mmx-dot][data-mmx-bucket="waiting"]):not([data-mmx-drop])::after,#mmx-super-pins .mmx-super-waiting>button:first-child::after{content:"⚙︎" / "";position:absolute;right:5px;top:50%;transform:translateY(-50%);font:bold 17px/1 system-ui;color:var(--mmx-wait-text);pointer-events:none}',
       // Respect the host theme even when the OS prefers the opposite scheme.
       'html.light :is([data-session-id],#mmx-super-pins,[data-mmx-super-toggle],[data-mmx-pinned-collapse],#' + SUMMARY_ID + '){color-scheme:light}',
       'html.dark :is([data-session-id],#mmx-super-pins,[data-mmx-super-toggle],[data-mmx-pinned-collapse],#' + SUMMARY_ID + '){color-scheme:dark}',
@@ -235,10 +254,12 @@ function __mmxStatusMain(cfg) {
       '  --mmx-mist:light-dark(#eef5ff,#1c2a40);--mmx-edge:light-dark(#d1e2fa,#344968);',
       '  --mmx-heading:light-dark(#244f87,#b2d1ff);--mmx-ink:light-dark(#20334c,#e4edfa);',
       '  --mmx-hover:rgba(75,142,232,.09);',
-      '  --mmx-run:light-dark(#10877e,#50c9bb);--mmx-run-text:light-dark(#075953,#8ce0d5);',
-      '  --mmx-run-bg:light-dark(rgba(15,159,143,.22),rgba(44,193,174,.24));',
-      '  --mmx-wait:light-dark(#b77709,#eeb44c);--mmx-wait-text:light-dark(#875300,#ffd183);',
-      '  --mmx-wait-bg:rgba(224,151,24,.09);',
+      '  --mmx-run:light-dark(#10877e,#50c9bb);--mmx-run-text:light-dark(#052e16,#dcfce7);',
+      '  --mmx-run-bg:light-dark(#86efac,#14532d);',
+      '  --mmx-wait:light-dark(#b77709,#eeb44c);--mmx-wait-text:light-dark(#3b2500,#fef3c7);',
+      '  --mmx-wait-bg:light-dark(#ffda4f,#644a08);',
+      '  --mmx-summary-text:light-dark(#9f1239,#fda4af);',
+      '  --mmx-active-status-ring:light-dark(#b91c1c,#fca5a5);',
       '  --mmx-paused:light-dark(#8262bf,#b9a0f2);--mmx-error:light-dark(#d74255,#ff8290);',
       '  --mmx-done:light-dark(#8494a9,#8799b2);',
       '  --mmx-active-bg: ' + cfg.activeBg + ';',
@@ -364,6 +385,97 @@ function __mmxStatusMain(cfg) {
   // Rows can be re-rendered at any time, so the node is re-found by id on
   // every pass instead of being cached.
   // ---------------------------------------------------------------------
+  var navLabels = ['轻应用', '插件·技能', '定时', '资料空间', '网站', '远程'];
+  var navHidden = new Set();
+  var navExpanded = false;
+  var navToggle;
+  var navAnchor;
+  var navGroup;
+
+  function findSidebarNav(root) {
+    var boundary = 'nav,[role="navigation"],aside,.mavis-sidebar,.mavis-sidebar-card,[data-testid="sidebar-content"]';
+    var newTaskLabel = /^新建任务(?:(?:(?:Ctrl|Cmd|Alt|Shift|⌘|⇧|⌥)\+?)+[A-Za-z0-9])?$/i;
+    var excluded = '[data-session-id],[data-shortcut-session-target],[data-pinned-section],#mmx-super-pins,main,[role="main"],[role="menu"],[role="dialog"],[role="listbox"]';
+    var entries = Array.from(root.querySelectorAll('button,[role="button"]')).filter(function (entry) {
+      return entry !== navToggle && !entry.closest(excluded);
+    });
+    var labels = entries.map(function (entry) { return entry.textContent.replace(/\s+/g, '').replace(/[·・•]/g, '·'); });
+    for (var i = 0; i < entries.length; i++) {
+      if (!newTaskLabel.test(labels[i])) continue;
+      var scope = entries[i].closest(boundary);
+      if (!scope) continue;
+      var group = entries[i].parentElement;
+      var bunny = null;
+      var targets = [];
+      for (var j = i + 1; j < entries.length; j++) {
+        var entry = entries[j];
+        var label = labels[j];
+        if (entry.closest(boundary) !== scope) continue;
+        if (/^(本地|云端)$/.test(label) || newTaskLabel.test(label)) break;
+        if (!bunny) {
+          if (/^Bunny(?:Beta)?(?:[0-9]+\+?)?$/i.test(label)) bunny = entry;
+          else if (navLabels.includes(label)) break;
+          continue;
+        }
+        if (label === navLabels[targets.length]) targets.push(entry);
+        else if (navLabels.includes(label)) break;
+        if (targets.length === navLabels.length) break;
+      }
+      if (targets.length !== navLabels.length) continue;
+      while (group && group !== mount && !group.contains(targets[targets.length - 1])) group = group.parentElement;
+      if (group && group !== mount && (scope || !group.querySelector('main,[role="main"]'))) {
+        return { group: group, bunny: bunny, targets: targets };
+      }
+    }
+    return null;
+  }
+
+  function syncSidebarNav() {
+    var nav = (navGroup && navGroup.isConnected && findSidebarNav(navGroup)) || findSidebarNav(mount);
+    navGroup = nav && nav.group;
+    var anchor = nav && nav.bunny.parentElement;
+    if (!anchor || anchor === mount || anchor === navGroup || anchor.contains(navGroup) ||
+        anchor.querySelector('[data-session-id],[data-pinned-section],main,[role="main"]') ||
+        anchor.children.length - (navToggle && navToggle.parentElement === anchor ? 1 : 0) > 4) anchor = null;
+    var nextHidden = new Set();
+    if (anchor && !navExpanded) nav.targets.forEach(function (entry) {
+      var row = entry;
+      while (row.parentElement !== navGroup && row.parentElement.children.length === 1 &&
+          row.parentElement.textContent === row.textContent) row = row.parentElement;
+      nextHidden.add(row);
+    });
+    navHidden.forEach(function (row) { if (!nextHidden.has(row)) row.removeAttribute('data-mmx-nav-hidden'); });
+    nextHidden.forEach(function (row) { if (!row.hasAttribute('data-mmx-nav-hidden')) row.setAttribute('data-mmx-nav-hidden', '1'); });
+    navHidden = nextHidden;
+    if (navAnchor !== anchor) {
+      if (navAnchor) navAnchor.removeAttribute('data-mmx-nav-anchor');
+      if (anchor) anchor.setAttribute('data-mmx-nav-anchor', '1');
+      navAnchor = anchor;
+    }
+    if (!anchor) {
+      if (navToggle) navToggle.remove();
+      return;
+    }
+    if (!navToggle) {
+      navToggle = document.createElement('button');
+      navToggle.type = 'button';
+      navToggle.setAttribute('data-mmx-nav-toggle', '1');
+      navToggle.addEventListener('click', function (event) {
+        event.stopPropagation();
+        if (disposed) return;
+        navExpanded = !navExpanded;
+        syncSidebarNav();
+      });
+    }
+    if (navToggle.parentElement !== anchor || navToggle.nextSibling) anchor.appendChild(navToggle);
+    if (navToggle.getAttribute('aria-expanded') !== String(navExpanded)) {
+      var label = navExpanded ? '收起侧栏入口' : '展开侧栏入口';
+      navToggle.setAttribute('aria-expanded', String(navExpanded));
+      navToggle.setAttribute('aria-label', label);
+      navToggle.setAttribute('title', label);
+    }
+  }
+
   function ensureSummary() {
     var sec = document.querySelector('[data-pinned-section]');
     var bar = document.getElementById(SUMMARY_ID);
@@ -383,12 +495,12 @@ function __mmxStatusMain(cfg) {
     // role="group" 不是装饰：一个没有 role 的裸 <div> 上的 aria-label 多数读屏
     // 直接忽略，写上去等于没写。group 只影响可及性树，不参与布局。
     bar.setAttribute('role', 'group');
-    bar.setAttribute('title', '状态点图例：青绿=正在运行，琥珀=有子代理在运行，'
+    bar.setAttribute('title', '状态图例：绿色=正在运行，黄色=有子代理在运行，'
       + '紫=本轮已中断或已取消，红=上一轮失败或存在错误，灰=上一轮已完成（需开启）。'
-      + '子代理按本地运行总数统计。其余数字按会话计，同一个会话在置顶区和列表里各出现一行也只计一次。');
-    bar.setAttribute('aria-label', '会话状态汇总。状态点图例：青绿色正在运行，'
-      + '琥珀色有子代理在运行，紫色本轮已中断或已取消，红色上一轮失败或存在错误，'
-      + '灰色上一轮已完成。子代理按本地运行总数统计。其余数字按会话去重，同一个会话出现两行也只计一次。');
+      + '子代理按本地运行总数统计。其余数字按侧栏会话计，同一个会话出现在列表、置顶或超级置顶中也只计一次。');
+    bar.setAttribute('aria-label', '会话状态汇总。状态图例：绿色正在运行，'
+      + '黄色有子代理在运行，紫色本轮已中断或已取消，红色上一轮失败或存在错误，'
+      + '灰色上一轮已完成。子代理按本地运行总数统计。其余数字按侧栏会话去重，包含普通置顶和超级置顶。');
     // No innerHTML: the selftest bans destructive DOM writes, and assigning
     // innerHTML to a node inside a React-owned tree is exactly the kind of
     // thing that gets silently reverted on the next render.
@@ -961,16 +1073,19 @@ function __mmxStatusMain(cfg) {
     b.setAttribute('aria-pressed', String(remove));
     b.setAttribute('title', remove ? '取消超级置顶' : '加入超级置顶');
     b.setAttribute('aria-label', b.getAttribute('title'));
-    var ns = 'http://www.w3.org/2000/svg';
-    var svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '16'); svg.setAttribute('height', '16');
-    svg.setAttribute('aria-hidden', 'true');
-    var path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', 'M12 2 15 8.5 22 9.5 17 14.5 18.2 21.5 12 18 5.8 21.5 7 14.5 2 9.5 9 8.5Z');
-    path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '1.7');
-    path.setAttribute('stroke-linejoin', 'round'); path.setAttribute('fill', remove ? 'currentColor' : 'none');
-    svg.appendChild(path); b.appendChild(svg);
+    if (remove) b.textContent = '取消';
+    else {
+      var ns = 'http://www.w3.org/2000/svg';
+      var svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('width', '16'); svg.setAttribute('height', '16');
+      svg.setAttribute('aria-hidden', 'true');
+      var path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', 'M12 2 15 8.5 22 9.5 17 14.5 18.2 21.5 12 18 5.8 21.5 7 14.5 2 9.5 9 8.5Z');
+      path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '1.7');
+      path.setAttribute('stroke-linejoin', 'round'); path.setAttribute('fill', 'none');
+      svg.appendChild(path); b.appendChild(svg);
+    }
     b.addEventListener('pointerdown', function (ev) {
       ev.stopPropagation();
       if (ev.isTrusted && !superDrag) superSkipClick = null;
@@ -1133,7 +1248,7 @@ function __mmxStatusMain(cfg) {
   // Keep the exact slot through a frame with neither section nor source.
   // Never discover a new parent from a matching session elsewhere.
   var superAnchor = null;
-  function syncSuperPins() {
+  function syncSuperPins(countSummary) {
     var sec = document.querySelector('[data-pinned-section]');
     var ids = new Set(superIds);
     superHidden.forEach(function (row) {
@@ -1236,8 +1351,15 @@ function __mmxStatusMain(cfg) {
       if (item.className !== cls) item.className = cls;
       var at = superPanel.children[index + 1];
       if (at !== item) superPanel.insertBefore(item, at || null);
+      if (countSummary && (bucket === 'running' || bucket === 'waiting') && item.isConnected &&
+          !item.closest('[hidden]') && (typeof item.checkVisibility !== 'function' ||
+          item.checkVisibility({ visibilityProperty: true }))) countSummary(id, bucket);
       // Keep the original button mounted for forwarding, DnD order and counts.
-      if (target && sec && sec.contains(source) && !source.parentElement.closest('[data-session-id]')) {
+      var linked = !!(target && sec && sec.contains(source) && !source.parentElement.closest('[data-session-id]'));
+      if (item.hasAttribute('data-mmx-super-fallback') === linked) {
+        if (linked) item.removeAttribute('data-mmx-super-fallback'); else item.setAttribute('data-mmx-super-fallback', '');
+      }
+      if (linked) {
         if (source.getAttribute('data-mmx-super-source') !== id) source.setAttribute('data-mmx-super-source', id);
         superHidden.add(source);
       }
@@ -1275,6 +1397,12 @@ function __mmxStatusMain(cfg) {
     // pass touch" number, and collapsing it would hide the duplication instead
     // of reporting it.
     var seenForSummary = new Set();
+    function countSummary(id, bucket) {
+      if (seenForSummary.has(id)) return;
+      seenForSummary.add(id);
+      if (bucket === 'running') stats.runningOnScreen++;
+      if (bucket === 'waiting') stats.waitingOnScreen++;
+    }
 
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i];
@@ -1362,12 +1490,8 @@ function __mmxStatusMain(cfg) {
       // have both copies mounted. The dots above stay per row -- a row the user
       // can see must be painted -- and stats.rows stays a row count for the
       // same reason. This gate is deliberately NOT keyed on fromCloud: a cloud
-      // running row is the same teal bar and must land in the same number.
-      if (!seenForSummary.has(id)) {
-        seenForSummary.add(id);
-        if (bucket === 'running') stats.runningOnScreen++;
-        if (bucket === 'waiting') stats.waitingOnScreen++;
-      }
+      // running row is the same green row and must land in the same number.
+      countSummary(id, bucket);
       if (fromCloud) stats.cloudOnScreen++;
     }
 
@@ -1419,7 +1543,8 @@ function __mmxStatusMain(cfg) {
     // 第三参：daemon 下发的活跃运行元数据（cfg.activeRunningMetadata）；undefined
     // （旧调用方没接）时保留旧宿主序语义，不 fail-closed。
     pinnedPromoteTick(sharedTopmostCap, map, cfg.activeRunningMetadata);
-    if (typeof syncSuperPins === 'function') syncSuperPins();
+    if (typeof syncSuperPins === 'function') syncSuperPins(scope ? undefined : countSummary);
+    syncSidebarNav();
     updateSummary(stats.runningOnScreen, stats.waitingOnScreen, stats.runningSubagents);
     updateStaleNote(Date.now() - lastRefreshAt);
 
@@ -6179,6 +6304,11 @@ function __mmxStatusMain(cfg) {
       disposeCloud();
       if (typeof clearSuperMenu === 'function') clearSuperMenu();
       if (typeof disposeSuperPins === 'function') disposeSuperPins();
+      navHidden.forEach(function (row) { row.removeAttribute('data-mmx-nav-hidden'); });
+      navHidden.clear();
+      navGroup = null;
+      if (navToggle) navToggle.remove();
+      if (navAnchor) navAnchor.removeAttribute('data-mmx-nav-anchor');
       try { observer.disconnect(); } catch (e) {}
       try { expandGuardObserver.disconnect(); } catch (e) {}
       window.removeEventListener('mavis:status-refresh', handler);
@@ -6284,8 +6414,8 @@ export function buildBootstrapExpression(cfg) {
     // sets display:flex; it only moves nodes.
     reorder: true,
     // Shared defaults for host and super-pinned selections. CLI overrides still win.
-    activeBg: 'light-dark(#5b21b6,#c4b5fd)',
-    activeBgHover: 'light-dark(#4c1d95,#d8b4fe)',
+    activeBg: 'light-dark(#b91c1c,#fca5a5)',
+    activeBgHover: 'light-dark(#991b1b,#fecaca)',
     activeBar: 'light-dark(#2876d9,#75b6ff)',
     status: {},
     // 活跃运行元数据（daemon 下发的 { id, activeRunningSequence, activeRunningSinceMs,

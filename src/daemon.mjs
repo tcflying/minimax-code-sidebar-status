@@ -971,7 +971,7 @@ async function main() {
     boot && boot.initial && boot.initial.newMainSessions,
     sentNewMainIds(newMain)
   );
-  if (args.activeBg) log('选中行底色:', args.activeBg); else log('选中行底色: 默认随主题切换（浅色主题深紫底，深色主题浅紫底）');
+  if (args.activeBg) log('选中行底色:', args.activeBg); else log('选中行底色: 默认随主题切换（浅色主题深红底，深色主题浅红底）');
   log('done 点显示:', args.showDone ? '开' : '关（默认，只有绿/黄/红）');
   log('启动时折叠展开组:', args.collapse ? '开（主上要求：任何时候不自动展开）' : '关');
   log('running 行置顶:', args.reorder ? '开（默认开启；已知副作用见 page-script 注释，--no-reorder 可关）' : '关（--no-reorder 显式关闭）');
