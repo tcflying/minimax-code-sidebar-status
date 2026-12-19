@@ -207,6 +207,8 @@ function __mmxStatusMain(cfg) {
       '#mmx-super-pins button,[data-mmx-super-toggle]{font:inherit;color:inherit;cursor:pointer;border:0;background:none;border-radius:7px;height:30px}',
       '[data-mmx-super-id]>button:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;padding:0 8px 0 14px}',
       '#mmx-super-pins [data-mmx-super-id]>button:first-child{cursor:grab;user-select:none}',
+      '#mmx-super-pins [data-mmx-super-id][data-mmx-super-editing]>button{display:none}',
+      '[data-pinned-section] [data-session-id][data-mmx-super-source][data-mmx-super-editing-row]{display:block!important;position:fixed!important;z-index:10!important;margin:0!important;padding:0!important;box-sizing:border-box!important}',
       '#mmx-super-pins[data-mmx-dragging],#mmx-super-pins[data-mmx-dragging] button{cursor:grabbing}',
       '[data-mmx-drop]{position:relative}',
       '[data-mmx-drop]::after{content:"";position:absolute;left:5px;right:5px;height:2px;border-radius:2px;background:light-dark(#1766df,#82bcff);pointer-events:none}',
@@ -1030,6 +1032,137 @@ function __mmxStatusMain(cfg) {
     })));
   } catch (e) { /* unavailable or corrupt storage */ }
 
+  // 超级置顶的最近启动升顶：独立状态机，只改 superIds，不碰普通置顶/锁。
+  var superStartSeen = Object.create(null);
+  function superStartEditable(node) {
+    if (!node || node.nodeType !== 1) return false;
+    var tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (node.isContentEditable === true) return true;
+    var ce = node.getAttribute && node.getAttribute('contenteditable');
+    return ce === '' || ce === 'true' || ce === 'plaintext-only';
+  }
+  function superStartHidden(node) {
+    for (var n = node; n && n.nodeType === 1; n = n.parentElement) {
+      if (n.hasAttribute && (n.hasAttribute('hidden') || n.getAttribute('aria-hidden') === 'true')) return true;
+      var cls = n.getAttribute && n.getAttribute('class');
+      if (cls && /(^|\s)ant-dropdown-hidden(\s|$)/.test(cls)) return true;
+      if (n.style && (n.style.display === 'none' || n.style.visibility === 'hidden')) return true;
+    }
+    return false;
+  }
+  function superStartEditOpen(root) {
+    if (!root) return false;
+    var els = root.querySelectorAll('input,textarea,select,[contenteditable]');
+    for (var i = 0; i < els.length; i++) {
+      if (superStartEditable(els[i]) && elementIsVisible(els[i])) return true;
+    }
+    return false;
+  }
+  function superStartMenuOpen() {
+    var ul = typeof superMenu !== 'undefined' && superMenu ? superMenu.ul : null;
+    if (ul && ul.isConnected && !superStartHidden(ul) && elementIsVisible(ul)) return true;
+    var els = document.querySelectorAll('.ant-dropdown-menu,[role="menu"],.matrix-menu,[role="listbox"]');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (superStartHidden(el) || !elementIsVisible(el)) continue;
+      if (el.querySelector('.matrix-menu-item')) return true;
+    }
+    return false;
+  }
+  function superStartPaused() {
+    if (superDrag) return true;
+    try {
+      if (typeof superEditingActive === 'function' && superEditingActive()) return true;
+      if (superPanel && superPanel.getAttribute && superPanel.getAttribute('data-mmx-super-renaming')) return true;
+      if (superPanel && superPanel.isConnected && superStartEditOpen(superPanel)) return true;
+      var sec = document.querySelector('[data-pinned-section]');
+      if (sec && superStartEditOpen(sec)) return true;
+      if (superStartMenuOpen()) return true;
+    } catch (e) {}
+    return false;
+  }
+  function superStartReliable() {
+    var out = Object.create(null), dup = Object.create(null), meta = cfg.activeRunningMetadata;
+    if (!Array.isArray(meta)) return out;
+    for (var i = 0; i < meta.length; i++) {
+      var rec = meta[i];
+      if (!rec || typeof rec.id !== 'string') continue;
+      if (dup[rec.id]) continue;
+      if (rec.sortable !== true || typeof rec.activeRunningSinceMs !== 'number' ||
+          !isFinite(rec.activeRunningSinceMs) || rec.activeRunningSinceMs < 0) continue;
+      if (out[rec.id]) { delete out[rec.id]; dup[rec.id] = true; }
+      else out[rec.id] = rec;
+    }
+    return out;
+  }
+  function superStartOrderTick() {
+    var present = Object.create(null), seen = Object.create(null), i, id;
+    for (i = 0; i < superIds.length; i++) {
+      id = superIds[i];
+      if (typeof id === 'string') present[id] = true;
+    }
+    for (id in superStartSeen) if (!present[id]) delete superStartSeen[id];
+    var reliable = superStartReliable(), st = cfg.status || {}, fresh = [];
+    var activeNow = Object.create(null);
+    for (i = 0; i < superIds.length; i++) {
+      id = superIds[i];
+      if (typeof id !== 'string' || seen[id]) continue;
+      seen[id] = true;
+      var bucket = st[id] || (cloudState && cloudState.get(id));
+      if (bucket !== 'running' && bucket !== 'waiting') { delete superStartSeen[id]; continue; }
+      activeNow[id] = true;
+      var prev = superStartSeen[id];
+      if (!prev) prev = superStartSeen[id] = { promoted: null };
+      if (bucket !== 'running') continue;
+      var rec = reliable[id];
+      if (!rec) continue;
+      var since = rec.activeRunningSinceMs;
+      if (prev.promoted === since) continue;
+      fresh.push({ id: id, since: since, seq: rec.activeRunningSequence, at: i });
+    }
+    if (!fresh.length || superStartPaused()) return;
+    fresh.sort(function (a, b) {
+      if (a.since !== b.since) return b.since - a.since;
+      if (typeof a.seq === 'number' && typeof b.seq === 'number' && a.seq !== b.seq) return b.seq - a.seq;
+      return a.at - b.at;
+    });
+    var freshIds = Object.create(null), taken = Object.create(null), next = [];
+    for (i = 0; i < fresh.length; i++) freshIds[fresh[i].id] = true;
+    for (i = 0; i < superIds.length; i++) {
+      id = superIds[i];
+      if (typeof id !== 'string' || freshIds[id] || taken[id]) continue;
+      taken[id] = true; next.push(id);
+    }
+    for (i = 0; i < fresh.length; i++) {
+      var cand = fresh[i], pos = 0;
+      for (var k = 0; k < next.length; k++) {
+        var other = next[k], or = activeNow[other] ? reliable[other] : null;
+        if (!or) continue;
+        var ahead;
+        if (or.activeRunningSinceMs !== cand.since) ahead = or.activeRunningSinceMs > cand.since;
+        else if (typeof or.activeRunningSequence === 'number' && typeof cand.seq === 'number')
+          ahead = or.activeRunningSequence >= cand.seq;
+        else ahead = true;
+        if (ahead) pos = k + 1;
+      }
+      next.splice(pos, 0, cand.id);
+    }
+    var changed = next.length !== superIds.length;
+    if (!changed) for (i = 0; i < next.length; i++) if (next[i] !== superIds[i]) { changed = true; break; }
+    if (changed) {
+      superIds.length = 0;
+      for (i = 0; i < next.length; i++) superIds.push(next[i]);
+      try {
+        localStorage.setItem(superKey, JSON.stringify(superIds));
+        superUnsaved = false;
+      } catch (e) { superUnsaved = true; }
+    }
+    for (i = 0; i < fresh.length; i++) {
+      if (superStartSeen[fresh[i].id]) superStartSeen[fresh[i].id].promoted = fresh[i].since;
+    }
+  }
+
   function superTarget(row) {
     if (!row) return null;
     var main = row.querySelector('button[data-shortcut-session-target]') || row.querySelector('button.mavis-sidebar-item');
@@ -1041,11 +1174,151 @@ function __mmxStatusMain(cfg) {
     var rows = superPanel.parentElement.querySelectorAll('[data-session-id]'), fallback;
     for (var i = 0; i < rows.length; i++) {
       if (bucketsOf(rows[i]) !== id || (cfg.scope && !rows[i].matches(cfg.scope))) continue;
-      if (!superTarget(rows[i])) continue;
+      if (!superTarget(rows[i]) && !(superEdit && superEdit.row === rows[i])) continue;
       if (rows[i].closest('[data-pinned-section]')) return rows[i];
       if (!fallback) fallback = rows[i];
     }
     return fallback;
+  }
+
+  // In-place rename reuses the host's own controlled input in the pinned row
+  // without moving it: moving a React-owned node can blur-commit or make
+  // React's later removeChild throw. While renaming, that row loses superTarget
+  // and would otherwise stop being hidden, so it is pinned as a fixed overlay
+  // over its super item and the native focus/handlers stay untouched.
+  var superEdit = null, superPositionHooked = false;
+  function superEditingActive() { return !!superEdit; }
+  function superEditingId() { return superEdit ? superEdit.id : null; }
+  function superFixedOrigin(el) {
+    for (var p = el.parentElement; p; p = p.parentElement) {
+      var cs = typeof getComputedStyle === 'function' ? getComputedStyle(p) : null;
+      if (!cs) continue;
+      var fixed = (cs.transform && cs.transform !== 'none') || (cs.perspective && cs.perspective !== 'none') ||
+        (cs.filter && cs.filter !== 'none') || (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+        (cs.contain && /paint|layout|strict|content/.test(cs.contain)) ||
+        (cs.willChange && /transform|perspective|filter|contain/.test(cs.willChange));
+      if (!fixed) continue;
+      var pr = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+      if (pr) return { x: pr.left + (p.clientLeft || 0), y: pr.top + (p.clientTop || 0) };
+    }
+    return { x: 0, y: 0 };
+  }
+  function superClipInset(el, r) {
+    var top = r.top, left = r.left, bottom = r.bottom, right = r.right, clipped = false;
+    for (var p = el.parentElement; p; p = p.parentElement) {
+      var cs = typeof getComputedStyle === 'function' ? getComputedStyle(p) : null;
+      if (!cs) continue;
+      var ox = cs.overflowX || cs.overflow, oy = cs.overflowY || cs.overflow;
+      if ((!ox || ox === 'visible') && (!oy || oy === 'visible')) continue;
+      var pr = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+      if (!pr) continue;
+      var px = pr.left + (p.clientLeft || 0), py = pr.top + (p.clientTop || 0);
+      if (ox && ox !== 'visible') { left = Math.max(left, px); right = Math.min(right, px + (p.clientWidth || pr.width)); clipped = true; }
+      if (oy && oy !== 'visible') { top = Math.max(top, py); bottom = Math.min(bottom, py + (p.clientHeight || pr.height)); clipped = true; }
+    }
+    if (!clipped) return null;
+    return { top: Math.max(0, top - r.top), right: Math.max(0, r.right - right),
+      bottom: Math.max(0, r.bottom - bottom), left: Math.max(0, left - r.left) };
+  }
+  function superPositionEdit(e) {
+    if (!superEdit || superEdit !== e || !e.row || !e.item || !e.item.isConnected) return;
+    if (typeof e.item.getBoundingClientRect !== 'function') return;
+    var r = e.item.getBoundingClientRect();
+    if (!r || (!r.width && !r.height)) return;
+    var origin = superFixedOrigin(e.item), s = e.row.style;
+    var left = Math.round(r.left - origin.x), top = Math.round(r.top - origin.y);
+    var width = Math.round(r.width), height = Math.round(r.height);
+    if (s.position !== 'fixed') s.position = 'fixed';
+    if (s.left !== left + 'px') s.left = left + 'px';
+    if (s.top !== top + 'px') s.top = top + 'px';
+    if (s.width !== width + 'px') s.width = width + 'px';
+    if (s.height !== height + 'px') s.height = height + 'px';
+    var clip = superClipInset(e.item, r), hidden = false, path = '';
+    if (clip) {
+      hidden = clip.top >= r.height || clip.bottom >= r.height || clip.left >= r.width || clip.right >= r.width;
+      if (!hidden && (clip.top || clip.right || clip.bottom || clip.left)) {
+        path = 'inset(' + Math.round(clip.top) + 'px ' + Math.round(clip.right) + 'px ' + Math.round(clip.bottom) + 'px ' + Math.round(clip.left) + 'px)';
+      }
+    }
+    if (s.visibility !== (hidden ? 'hidden' : '')) s.visibility = hidden ? 'hidden' : '';
+    if (s.clipPath !== path) s.clipPath = path;
+    var active = document.activeElement;
+    if (!e.selected) {
+      e.selected = true;
+      try {
+        if (active !== e.input && typeof e.input.focus === 'function') e.input.focus();
+        if (typeof e.input.select === 'function') e.input.select();
+      } catch (err) {}
+    } else if (active !== e.input && (!active || active === document.body) && typeof e.input.focus === 'function') {
+      try { e.input.focus(); } catch (err) {}
+    }
+  }
+  function superPositionCurrent() { if (superEdit) superPositionEdit(superEdit); }
+  function superWatchPosition(on) {
+    if (on === superPositionHooked) return;
+    superPositionHooked = on;
+    try {
+      if (on) {
+        window.addEventListener('scroll', superPositionCurrent, true);
+        window.addEventListener('resize', superPositionCurrent);
+      } else {
+        window.removeEventListener('scroll', superPositionCurrent, true);
+        window.removeEventListener('resize', superPositionCurrent);
+      }
+    } catch (err) {}
+  }
+  function superEndEdit() {
+    var e = superEdit;
+    if (!e) return;
+    superEdit = null;
+    superWatchPosition(false);
+    if (e.item) e.item.removeAttribute('data-mmx-super-editing');
+    if (superPanel && superPanel.getAttribute('data-mmx-super-renaming') === e.id) superPanel.removeAttribute('data-mmx-super-renaming');
+    if (e.row) {
+      e.row.removeAttribute('data-mmx-super-editing-row');
+      var s = e.row.style;
+      s.position = ''; s.left = ''; s.top = ''; s.width = ''; s.height = ''; s.visibility = ''; s.clipPath = '';
+    }
+  }
+  function superSyncEdit(sec, ids) {
+    if (superEdit && (!superEdit.row.isConnected || !sec || !sec.contains(superEdit.row) || !ids.has(superEdit.id) || superTarget(superEdit.row))) {
+      superEndEdit();
+    }
+    if (!superEdit && sec) {
+      var rows = sec.querySelectorAll('[data-session-id]'), pick = null;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i], id = bucketsOf(row);
+        if (!id || !ids.has(id) || (cfg.scope && !row.matches(cfg.scope)) || row.parentElement.closest('[data-session-id]')) continue;
+        if (superTarget(row)) continue;
+        var input = row.querySelector('input');
+        if (!input) continue;
+        if (superHidden.has(row)) { pick = { row: row, id: id, input: input }; break; }
+        if (!pick) pick = { row: row, id: id, input: input };
+      }
+      if (pick) {
+        superEdit = { id: pick.id, row: pick.row, input: pick.input, item: null, selected: false };
+        if (pick.row.getAttribute('data-mmx-super-source') !== pick.id) pick.row.setAttribute('data-mmx-super-source', pick.id);
+        if (pick.row.getAttribute('data-mmx-super-editing-row') !== '') pick.row.setAttribute('data-mmx-super-editing-row', '');
+        superHidden.add(pick.row);
+        superWatchPosition(true);
+      }
+    }
+    return superEdit;
+  }
+  function superAttachEdit(item, e) {
+    if (item.getAttribute('data-mmx-super-editing') !== '') item.setAttribute('data-mmx-super-editing', '');
+    if (superPanel && superPanel.getAttribute('data-mmx-super-renaming') !== e.id) superPanel.setAttribute('data-mmx-super-renaming', e.id);
+    e.item = item;
+    superPositionEdit(e);
+  }
+  function superRename(id) {
+    var row = superSource(id);
+    var btn = row && row.querySelector('[data-session-rename-trigger]');
+    if (!btn || !btn.isConnected) { superOpen(id, true); return; }
+    try {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 2 }));
+    } catch (err) {}
   }
 
   function superOpen(id, reveal) {
@@ -1238,7 +1511,9 @@ function __mmxStatusMain(cfg) {
     open.addEventListener('click', function (ev) {
       ev.stopPropagation();
       if (skipSuperClick(ev)) return;
-      if (!disposed && ev.isTrusted && open.isConnected && superIds.indexOf(id) >= 0) superOpen(id, true);
+      if (!disposed && ev.isTrusted && open.isConnected && superIds.indexOf(id) >= 0) {
+        if (ev.detail > 1) superRename(id); else superOpen(id, true);
+      }
     });
     item.appendChild(open);
     item.appendChild(superStar(id, true));
@@ -1249,16 +1524,20 @@ function __mmxStatusMain(cfg) {
   // Never discover a new parent from a matching session elsewhere.
   var superAnchor = null;
   function syncSuperPins(countSummary) {
+    superStartOrderTick();
     var sec = document.querySelector('[data-pinned-section]');
     var ids = new Set(superIds);
+    var edit = superSyncEdit(sec, ids);
     superHidden.forEach(function (row) {
-      if (!sec || !sec.contains(row) || !ids.has(bucketsOf(row)) || !superTarget(row) ||
+      var editing = edit && edit.row === row;
+      if (!sec || !sec.contains(row) || !ids.has(bucketsOf(row)) || (!superTarget(row) && !editing) ||
           (cfg.scope && !row.matches(cfg.scope)) || row.parentElement.closest('[data-session-id]')) {
         row.removeAttribute('data-mmx-super-source'); superHidden.delete(row);
       }
     });
     superButtons.forEach(function (b, row) {
-      if (!sec || !sec.contains(row) || !b.isConnected || !superTarget(row) || (cfg.scope && !row.matches(cfg.scope)) || bucketsOf(row) !== b.getAttribute('data-mmx-super-toggle') || ids.has(bucketsOf(row))) {
+      var ed = edit && edit.row === row;
+      if (!sec || !sec.contains(row) || !b.isConnected || (!superTarget(row) && !ed) || (cfg.scope && !row.matches(cfg.scope)) || bucketsOf(row) !== b.getAttribute('data-mmx-super-toggle') || ids.has(bucketsOf(row))) {
         b.remove(); superButtons.delete(row);
       }
     });
@@ -1297,7 +1576,7 @@ function __mmxStatusMain(cfg) {
       var row = rows[i], id = bucketsOf(row);
       if (!id || (cfg.scope && !row.matches(cfg.scope)) || row.parentElement.closest('[data-session-id]')) continue;
       var main = superTarget(row);
-      if (!main) continue;
+      if (!main && !(edit && edit.row === row)) continue;
       if (ids.has(id)) { sources.set(id, row); continue; }
       var host = main.parentElement;
       var star = superButtons.get(row);
@@ -1336,6 +1615,7 @@ function __mmxStatusMain(cfg) {
     superIds.forEach(function (id, index) {
       var item = superItems.get(id);
       if (!item) { item = superItem(id); superItems.set(id, item); }
+      var editing = !!(edit && edit.id === id);
       var source = sources.get(id), target = superTarget(source);
       var text = target && (target.querySelector('span.flex-1.truncate') || target).textContent.trim();
       if (text) superTitles.set(id, text);
@@ -1345,17 +1625,20 @@ function __mmxStatusMain(cfg) {
       var tip = source ? label : label + ' · 会话暂未加载，点击重试';
       if (superIds.length > 1) tip += ' · 拖动排序';
       if (open.getAttribute('title') !== tip) open.setAttribute('title', tip);
-      var selected = target && (target.classList.contains('bg-bg_interaction_tertiary_hover') || target.getAttribute('aria-selected') === 'true');
       var bucket = (cfg.status || {})[id] || cloudState.get(id);
-      var cls = (selected ? 'mmx-super-active ' : '') + (DOT_SEMANTIC[bucket] && (bucket !== 'done' || cfg.showDone) ? 'mmx-super-' + bucket : '');
-      if (item.className !== cls) item.className = cls;
+      if (!editing) {
+        var selected = target && (target.classList.contains('bg-bg_interaction_tertiary_hover') || target.getAttribute('aria-selected') === 'true');
+        var cls = (selected ? 'mmx-super-active ' : '') + (DOT_SEMANTIC[bucket] && (bucket !== 'done' || cfg.showDone) ? 'mmx-super-' + bucket : '');
+        if (item.className !== cls) item.className = cls;
+      }
       var at = superPanel.children[index + 1];
       if (at !== item) superPanel.insertBefore(item, at || null);
+      if (editing) superAttachEdit(item, edit);
       if (countSummary && (bucket === 'running' || bucket === 'waiting') && item.isConnected &&
           !item.closest('[hidden]') && (typeof item.checkVisibility !== 'function' ||
           item.checkVisibility({ visibilityProperty: true }))) countSummary(id, bucket);
       // Keep the original button mounted for forwarding, DnD order and counts.
-      var linked = !!(target && sec && sec.contains(source) && !source.parentElement.closest('[data-session-id]'));
+      var linked = !!((target || (editing && edit.row === source)) && sec && sec.contains(source) && !source.parentElement.closest('[data-session-id]'));
       if (item.hasAttribute('data-mmx-super-fallback') === linked) {
         if (linked) item.removeAttribute('data-mmx-super-fallback'); else item.setAttribute('data-mmx-super-fallback', '');
       }
@@ -1370,6 +1653,7 @@ function __mmxStatusMain(cfg) {
 
   function disposeSuperPins() {
     cancelSuperDrag();
+    superEndEdit(true);
     superHidden.forEach(function (row) { row.removeAttribute('data-mmx-super-source'); });
     superHidden.clear();
     superButtons.forEach(function (b) { b.remove(); });

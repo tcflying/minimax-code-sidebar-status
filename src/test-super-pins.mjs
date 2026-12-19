@@ -56,6 +56,7 @@ function row(id) {
   // logs/superpin-layout/layout.json:6-8, without any pre-existing lock control.
   const box = (cls, ...children) => el('div', { class: cls }, children);
   const main = el('button', { type: 'button', 'data-shortcut-session-target': id,
+    'data-session-rename-trigger': id,
     class: 'rounded-lg flex items-center w-full' }, [
     box('min-w-0 flex-1', box('flex items-center', el('span', { class: 'flex items-center' }),
       el('span', { class: 'flex-1 truncate', text: 'Session ' + id }))),
@@ -593,6 +594,155 @@ try {
     }
   }
 
+  // In-place rename: the host keeps its own controlled input in the pinned row;
+  // the super row only pins that row as a fixed overlay and hides the copy.
+  {
+    storage.set(key, JSON.stringify(['x', 'y']));
+    list.appendChild(row('x'));
+    list.appendChild(row('y'));
+    inject();
+    const item = id => panel().querySelector('[data-mmx-super-id="' + id + '"]');
+    const source = id => list.querySelector('[data-session-id="' + id + '"]');
+    const titleBtn = id => item(id).querySelectorAll('button').find(b => !b.hasAttribute('data-mmx-super-toggle'));
+    const hostEdit = (rowNode, value) => {
+      const saved = rowNode.firstElementChild;
+      for (const c of [...rowNode.childNodes]) rowNode.removeChild(c);
+      rowNode.setAttribute('class', 'w-full h-[30px]');
+      const wrap = el('div', { class: 'flex h-full items-center pl-2 pr-0.5' });
+      const inner = el('div', { class: 'flex min-w-0 flex-1 items-center gap-2 mr-2' });
+      const input = el('input', { class: 'desktop-text-ui-body h-6 min-w-0 flex-1' });
+      input.value = value;
+      const state = { input, wrap, inner, saved, focus: 0, select: 0, keys: [], composing: false, blur: 0 };
+      input.focus = () => { state.focus++; document.activeElement = input; };
+      input.select = () => { state.select++; };
+      input.addEventListener('keydown', ev => state.keys.push(ev.key));
+      input.addEventListener('compositionstart', () => { state.composing = true; });
+      input.addEventListener('compositionend', () => { state.composing = false; });
+      input.addEventListener('blur', () => { state.blur++; });
+      inner.appendChild(input); wrap.appendChild(inner); rowNode.appendChild(wrap);
+      return state;
+    };
+    const mainX = source('x').querySelector('[data-shortcut-session-target]');
+    const details = [];
+    mainX.addEventListener('click', ev => details.push(ev.detail));
+    opened.length = 0;
+    titleBtn('x').dispatch('click', { isTrusted: true, detail: 1 });
+    settle();
+    assert.equal(opened.length, 1, 'first click of double-click selects the session');
+    details.length = 0; opened.length = 0;
+    titleBtn('x').dispatch('click', { isTrusted: true, detail: 2 });
+    settle();
+    assert.deepEqual(details, [1, 2], 'double click dispatches host rename click sequence');
+    assert.equal(opened.length, 2, 'host source trigger received both clicks');
+    assert.equal(source('x').querySelector('input'), null, 'plugin does not start a fake editor');
+    opened.length = 0;
+    contextMenu('x', 'title');
+    assert.equal(opened.length, 0, 'context menu rename path does not activate the session');
+    // Host menu rename and double click both end in the same host rename state.
+    const rowX = source('x');
+    const savedX = rowX.firstElementChild;
+    const mainSpanX = mainX.querySelector('span.flex-1.truncate');
+    window.__mmxStatus.refresh({ x: 'running' });
+    settle();
+    assert.equal(item('x').className, 'mmx-super-running');
+    const editX = hostEdit(rowX, 'Draft x');
+    document.activeElement = null;
+    item('x').getBoundingClientRect = () => ({ left: 8, top: 245, width: 262, height: 30, right: 270, bottom: 275 });
+    window.__mmxStatus.refresh({ x: 'running' });
+    settle();
+    assert.equal(item('x').getAttribute('data-mmx-super-editing'), '');
+    assert.equal(panel().getAttribute('data-mmx-super-renaming'), 'x');
+    assert.equal(rowX.getAttribute('data-mmx-super-editing-row'), '');
+    assert.equal(rowX.getAttribute('data-mmx-super-source'), 'x', 'source stays hidden outside the overlay');
+    assert.equal(rowX.style.position, 'fixed');
+    assert.equal(rowX.style.left, '8px');
+    assert.equal(rowX.style.top, '245px');
+    assert.equal(rowX.style.width, '262px');
+    assert.equal(rowX.style.height, '30px');
+    assert.equal(editX.input.parentElement, editX.inner, 'native input stays in host parent');
+    assert.equal(rowX.querySelector('input'), editX.input);
+    assert.equal(editX.input.value, 'Draft x');
+    assert.equal(editX.focus, 1);
+    assert.equal(editX.select, 1);
+    assert.equal(document.activeElement, editX.input);
+    assert.equal(item('x').className, 'mmx-super-running', 'styling preserved while editing');
+    assert.equal(item('x').hasAttribute('data-mmx-super-fallback'), false);
+    assert.ok(item('x').querySelector('button[data-mmx-super-toggle]'), 'star survives editing');
+    editX.input.dispatch('compositionstart');
+    editX.input.dispatch('keydown', { key: 'Enter', isComposing: true });
+    editX.input.dispatch('compositionend');
+    editX.input.dispatch('keydown', { key: 'Escape' });
+    editX.input.dispatch('blur');
+    assert.deepEqual(editX.keys, ['Enter', 'Escape'], 'native key handlers still receive events');
+    assert.equal(editX.composing, false);
+    assert.equal(editX.blur, 1, 'native blur still reaches host');
+    // Scroll and resize follow the super item without touching focus.
+    item('x').getBoundingClientRect = () => ({ left: 8, top: 200, width: 262, height: 30, right: 270, bottom: 230 });
+    windowEvents.dispatch('scroll');
+    assert.equal(rowX.style.top, '200px');
+    assert.equal(editX.focus, 1);
+    // Same-id edit in the ordinary area must not be captured by the super row.
+    const grouped = root.appendChild(row('x'));
+    for (const c of [...grouped.childNodes]) grouped.removeChild(c);
+    const groupedInput = el('input', { class: 'host-rename' });
+    grouped.appendChild(groupedInput);
+    window.__mmxStatus.refresh({ x: 'running' });
+    settle();
+    assert.equal(groupedInput.parentElement, grouped, 'ordinary same-id editor stays put');
+    assert.equal(grouped.hasAttribute('data-mmx-super-editing-row'), false);
+    assert.equal(rowX.style.top, '200px', 'super editor unchanged by ordinary row');
+    grouped.remove();
+    settle();
+    // Host finishes the rename; the row returns to its normal hidden button.
+    for (const c of [...rowX.childNodes]) rowX.removeChild(c);
+    rowX.removeAttribute('class');
+    mainSpanX.textContent = 'Renamed x';
+    rowX.appendChild(savedX);
+    window.__mmxStatus.refresh({});
+    settle();
+    assert.equal(item('x').hasAttribute('data-mmx-super-editing'), false);
+    assert.equal(panel().hasAttribute('data-mmx-super-renaming'), false);
+    assert.equal(rowX.hasAttribute('data-mmx-super-editing-row'), false);
+    assert.equal(rowX.style.position, '');
+    assert.equal(rowX.style.top, '');
+    assert.equal(rowX.getAttribute('data-mmx-super-source'), 'x');
+    assert.equal(titleBtn('x').textContent, 'Renamed x');
+    assert.equal(editX.focus, 1);
+    // Source row rebuilt while editing: stale state clears, new row is adopted.
+    const rowY = source('y');
+    const editY = hostEdit(rowY, 'Draft y');
+    item('y').getBoundingClientRect = () => ({ left: 8, top: 275, width: 262, height: 30, right: 270, bottom: 305 });
+    window.__mmxStatus.refresh({});
+    settle();
+    assert.equal(item('y').getAttribute('data-mmx-super-editing'), '');
+    assert.equal(rowY.getAttribute('data-mmx-super-editing-row'), '');
+    const rowY2 = row('y');
+    list.insertBefore(rowY2, rowY);
+    rowY.remove();
+    const editY2 = hostEdit(rowY2, 'Draft y2');
+    item('y').getBoundingClientRect = () => ({ left: 8, top: 275, width: 262, height: 30, right: 270, bottom: 305 });
+    window.__mmxStatus.refresh({});
+    settle();
+    assert.equal(item('y').getAttribute('data-mmx-super-editing'), '');
+    assert.equal(rowY2.getAttribute('data-mmx-super-editing-row'), '');
+    assert.equal(rowY2.style.top, '275px');
+    assert.equal(editY2.focus, 1);
+    assert.equal(rowY.hasAttribute('data-mmx-super-editing-row'), false, 'replaced row cleaned');
+    assert.equal(rowY.querySelector('input'), editY.input);
+    // Disposing mid-edit leaves the host's native input in its own row.
+    window.__mmxStatus.dispose();
+    settle();
+    assert.equal(rowY2.hasAttribute('data-mmx-super-editing-row'), false);
+    assert.equal(rowY2.style.position, '');
+    assert.equal(rowY2.querySelector('input'), editY2.input);
+    assert.equal(document.querySelector('#mmx-super-pins'), null);
+    rowY2.remove();
+    rowX.remove();
+    storage.set(key, JSON.stringify(['e', 'b']));
+    inject();
+    check(['e', 'b']);
+  }
+
   for (const raw of ['{', '{}', '[null, 3, " ", ""]']) {
     storage.set(key, raw);
     inject();
@@ -615,6 +765,6 @@ try {
   window.__mmxStatus?.dispose();
 }
 settle();
-assert.equal(document.querySelectorAll('#mmx-super-pins,[data-mmx-super-id],[data-mmx-super-toggle],[data-mmx-super-source]').length, 0);
+assert.equal(document.querySelectorAll('#mmx-super-pins,[data-mmx-super-id],[data-mmx-super-toggle],[data-mmx-super-source],[data-mmx-super-editing-row],[data-mmx-super-editing]').length, 0);
 assert.equal(observers.live(), 0);
 console.log('Super pins OK (16 drag pairs, hit testing, cancellation, 24 host orders × 16 running sets, remount, reinjection, removal, recycling, disposal)');
