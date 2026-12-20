@@ -467,6 +467,27 @@ console.log('\n=== 17. DB 层的 NULL：行级拒绝，整读继续 ===');
     && ids(r2.confirmedCandidates).includes('mvs_np01'));
 }
 
+// ---------------------------------------------------------------------------
+console.log('\n=== 18. retire 只收确认态 ===');
+{
+  const d = createNewMainSessionDetector({ startedAtMs: T0 });
+  d.observe([], { observedAtMs: T0 + 1 });
+  d.observe([row({ id: 'mvs_rt01', createdAtMs: T0 + 10 })], { observedAtMs: T0 + 10 });
+  const candidateRetired = d.retire(['mvs_rt01']);
+  const s1 = d.snapshot();
+  check('18.1 candidate 调用 retire 不被抹掉且不计数',
+    candidateRetired === 0 && ids(s1.candidates).includes('mvs_rt01') && s1.retired.length === 0 && s1.tracked === 1,
+    `retired=${candidateRetired} tracked=${s1.tracked}`);
+  const r = d.observe([row({ id: 'mvs_rt01', createdAtMs: T0 + 10 })], { observedAtMs: T0 + 20 });
+  const confirmedRetired = d.retire(['mvs_rt01']);
+  const s2 = d.snapshot();
+  check('18.2 confirmed 仍可 retire',
+    ids(r.confirmedCandidates).includes('mvs_rt01') && confirmedRetired === 1
+    && s2.retired.length === 1 && s2.retired[0].id === 'mvs_rt01'
+    && s2.retired[0].reason === 'pending-ttl-expired' && s2.confirmed.length === 0,
+    `confirmed=${confirmedRetired} retired=${s2.retired.length}`);
+}
+
 console.log(`\npass=${pass} fail=${fail}`);
 console.log(fail === 0 ? 'test-new-main-sessions: ALL GREEN' : 'test-new-main-sessions: FAILED');
 process.exit(fail === 0 ? 0 : 1);

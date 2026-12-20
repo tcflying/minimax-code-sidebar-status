@@ -178,6 +178,13 @@ function safeJson(v) {
 // dropped (fail closed) instead of pushing an older, still undelivered event
 // out of the list.
 const NEW_MAIN_MAX_PENDING = 256;
+// An unacknowledged pending id is dropped after this long so a candidate the
+// page can never apply (readonly, failed) cannot hold a slot
+// forever. Anchored to the first successful observation that queued it.
+const NEW_MAIN_PENDING_TTL_MS = 15 * 60 * 1000;
+// A jump larger than this is a clock discontinuity (e.g. tests mixing a synthetic
+// boundary with Date.now), not elapsed pending age: re-anchor instead of expiring.
+const NEW_MAIN_PENDING_CLOCK_JUMP_MS = 24 * 60 * 60 * 1000;
 
 /**
  * A metadata row is trustworthy only when every column the delivery predicate
@@ -240,7 +247,7 @@ function indexMetadataRows(rows) {
 }
 
 /**
- * createNewMainFeed({ startedAtMs, maxTracked, candidateTtlMs, log })
+ * createNewMainFeed({ startedAtMs, maxTracked, candidateTtlMs, pendingTtlMs, log })
  *
  * startedAtMs is the run boundary. It is fixed here, taken once with
  * Date.now() before the first database read, and it never advances: it is NOT
@@ -266,6 +273,7 @@ export function createNewMainFeed({
   startedAtMs,
   maxTracked = NEW_MAIN_MAX_PENDING,
   candidateTtlMs,
+  pendingTtlMs = NEW_MAIN_PENDING_TTL_MS,
   log: logFn = () => {},
 } = {}) {
   if (!Number.isSafeInteger(startedAtMs)) {
@@ -357,45 +365,64 @@ export function createNewMainFeed({
    *    withdraw that id as well; the detector confirmed it only once, so it is
    *    not re-sent either.
    */
+  function expirePending(observedAtMs) {
+    const expired = [];
+    for (const p of [...pending.values()]) {
+      const age = Number.isSafeInteger(p.pendingSinceMs) ? observedAtMs - p.pendingSinceMs : 0;
+      if (age > NEW_MAIN_PENDING_CLOCK_JUMP_MS) {
+        p.pendingSinceMs = observedAtMs;
+        continue;
+      }
+      if (!Number.isSafeInteger(p.pendingSinceMs) || age >= pendingTtlMs) {
+        pending.delete(p.id);
+        expired.push(p.id);
+      }
+    }
+    if (expired.length && typeof detector.retire === 'function') detector.retire(expired);
+  }
+
   function revalidate(unique, conflicts, observedAtMs) {
+    const withdrawn = [];
+    const withdraw = (id) => { if (pending.delete(id)) withdrawn.push(id); };
     for (const p of [...pending.values()]) {
       if (conflicts.has(p.id)) {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       const row = unique.get(p.id);
       if (!row) {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       if (!isTrustedMetadataRow(row)) {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       if (row.createdAtMs !== p.createdAtMs) {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       if (row.createdAtMs < startedAtMs || row.createdAtMs > observedAtMs) {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       if (row.parentSessionId !== null && row.parentSessionId !== '') {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       if (row.sessionKind !== 'conversation') {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       if (row.visibility !== 'visible') {
-        pending.delete(p.id);
+        withdraw(p.id);
         continue;
       }
       if (row.archived !== 0) {
-        pending.delete(p.id);
+        withdraw(p.id);
       }
     }
+    if (withdrawn.length && typeof detector.retire === 'function') detector.retire(withdrawn, 'withdrawn');
   }
 
   /**
@@ -427,12 +454,13 @@ export function createNewMainFeed({
         '新会话额度耗尽，丢弃候选 ' + result.overflow.droppedNow + ' 个（上限 ' + result.overflow.limit + '）'
       );
     }
+    expirePending(observedAtMs);
     for (const c of result.confirmedCandidates) {
       if (pending.size >= maxTracked) {
         diag('pending 已满，丢弃新事件: ' + c.id);
         continue;
       }
-      if (!pending.has(c.id)) pending.set(c.id, { id: c.id, createdAtMs: c.createdAtMs });
+      if (!pending.has(c.id)) pending.set(c.id, { id: c.id, createdAtMs: c.createdAtMs, pendingSinceMs: observedAtMs });
     }
     revalidate(unique, conflicts, observedAtMs);
     sequence += 1;
@@ -469,9 +497,16 @@ export function createNewMainFeed({
   function acknowledge(ids) {
     if (!Array.isArray(ids)) return 0;
     let dropped = 0;
+    const droppedIds = [];
     for (const id of ids) {
-      if (typeof id === 'string' && pending.delete(id)) dropped++;
+      if (typeof id === 'string' && pending.delete(id)) {
+        dropped++;
+        droppedIds.push(id);
+      }
     }
+    // Once acknowledged the confirmed record no longer needs its capacity
+    // slot; retiring keeps its ledger entry so the id is never reported twice.
+    if (droppedIds.length && typeof detector.retire === 'function') detector.retire(droppedIds, 'acknowledged');
     return dropped;
   }
 

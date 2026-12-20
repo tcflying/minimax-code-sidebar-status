@@ -1805,6 +1805,11 @@ function __mmxStatusMain(cfg) {
     reapTopmost();
     // 红色悬停锁顶的后台维持。串在【已有的】这一趟里：本模块不新增任何
     // observer / interval / rAF。串行、有预算、不与任何一次宿主写并发。
+    // One apply() pass may attempt at most ONE host write across all four
+    // entries, even when that write throws and releases the gate in its catch.
+    hostPassDepth++;
+    hostPassUsed = false;
+    try {
     topLockTick();
     // 新出现的置顶项自动补到最顶。同样串在这一趟里，同样不新增任何调度。
     // 排在 topLockTick 之后：锁的维持先说话，本段在锁顶意图在场时让位。
@@ -1827,6 +1832,14 @@ function __mmxStatusMain(cfg) {
     // 第三参：daemon 下发的活跃运行元数据（cfg.activeRunningMetadata）；undefined
     // （旧调用方没接）时保留旧宿主序语义，不 fail-closed。
     pinnedPromoteTick(sharedTopmostCap, map, cfg.activeRunningMetadata);
+    // 新会话自动置顶串在已有三段之后：锁顶维持 > 新成员补到最顶 > 活动会话上浮 >
+    // 新会话补进置顶区。同一趟仍受同一把 hostCallTake 约束，最多一次宿主写；
+    // 前面的规则先拿闸时本段下一趟再续。
+    newMainSessionsTick();
+    } finally {
+      hostPassDepth--;
+    }
+    stats.newMainSessions = newMainSessionsReceipt();
     if (typeof syncSuperPins === 'function') syncSuperPins(scope ? undefined : countSummary);
     syncSidebarNav();
     updateSummary(stats.runningOnScreen, stats.waitingOnScreen, stats.runningSubagents);
@@ -2336,26 +2349,53 @@ function __mmxStatusMain(cfg) {
   // Returns this call's ticket object, or null when the gate is unavailable or
   // somebody else already holds it. Null must mean ZERO host writes, so every
   // caller has to treat it as a refusal, not as "try again".
-  function hostCallTake() {
+  // A host promise that never settles must not hold the shared gate forever.
+  // Same order of magnitude as STALE_AFTER_MS so one refused refresh cannot
+  // lock every entry out permanently.
+  var HOST_CALL_TIMEOUT_MS = 15000;
+  // One apply() pass may attempt at most ONE host write, even when that write
+  // throws synchronously and releases the gate in its catch. Reset at pass start.
+  var hostPassDepth = 0;
+  var hostPassUsed = false;
+  function hostCallTake() { return hostCallTakeTimed(null); }
+  function hostCallTakeTimed(onTimeout) {
     var g = hostGateState();
     if (!g) return null;
     if (g.ticket) return null;
+    if (hostPassDepth > 0 && hostPassUsed) return null;
     var ticket = {};
     g.ticket = ticket;
     // The ticket has to be VISIBLE on the shared object, or the write it
     // authorises would be unserialisable to the rest of the module.
     if (g.ticket !== ticket) { g.ticket = null; return null; }
+    if (hostPassDepth > 0) hostPassUsed = true;
+    ticket.timer = typeof window.setTimeout === 'function' ? window.setTimeout(function () {
+      ticket.timer = 0;
+      if (g.ticket !== ticket) return;
+      if (typeof onTimeout === 'function') {
+        try { onTimeout(); } catch (e) { /* never break the host app */ }
+      }
+      if (g.ticket === ticket) g.ticket = null;
+    }, HOST_CALL_TIMEOUT_MS) : 0;
     return ticket;
   }
   // Releases only its OWN ticket, by identity. A late settle from a superseded
-  // call can therefore never free the gate a newer call is holding. An
-  // unavailable gate is a no-op, never a throw: this runs from a Promise
-  // callback where throwing would surface as an unhandled rejection.
+  // or timed-out call can therefore never free the gate a newer call is
+  // holding; false means this ticket no longer owns the gate, so callers must
+  // not touch their state from that late settle. An unavailable gate is a
+  // no-op, never a throw: this runs from a Promise callback where throwing
+  // would surface as an unhandled rejection.
   function hostCallRelease(ticket) {
-    if (!ticket) return;
+    if (!ticket) return false;
+    if (ticket.timer) {
+      try { window.clearTimeout(ticket.timer); } catch (e) { /* ignore */ }
+      ticket.timer = 0;
+    }
     var g = hostGateState();
-    if (!g) return;
-    if (g.ticket === ticket) g.ticket = null;
+    if (!g) return false;
+    if (g.ticket !== ticket) return false;
+    g.ticket = null;
+    return true;
   }
   // The maintenance budget and the "do not auto-retry this target" marks have to
   // survive a re-injection too. Otherwise every daemon refresh hands the user a
@@ -2458,18 +2498,39 @@ function __mmxStatusMain(cfg) {
     return { slot: 1, lock: locked };
   }
 
-  // 目标是不是已经在【它该落的那一位】上。也是一条判据，两个纠正器共用。
-  //   有锁：落点是 RAW 下标（宿主那个插入下标就是 RAW 下标）
-  //   无锁：落点仍是本模块一直用的会话下标 0（不变）
-  function topmostAtSlot(cap, ids, id, slot) {
-    if (slot === 1) {
-      for (var i = 0; i < cap.order.length; i++) {
-        var it = cap.order[i];
-        if (it && it.type === 'session' && String(it.id) === id) return i === 1;
-      }
-      return false;
+  // 所有槽位一律用宿主 RAW 下标（宿主那个插入下标就是 RAW 下标）。order 里的
+  // 非 session 前缀（如分组行）原地保留：置顶区最顶的 RAW 槽位 = 前缀长度。
+  function topmostBaseSlot(cap) {
+    if (!cap || !cap.order || !isArray(cap.order)) return 0;
+    var i = 0;
+    while (i < cap.order.length) {
+      var it = cap.order[i];
+      if (it && it.type === 'session') break;
+      i++;
     }
-    return ids.indexOf(id) === 0;
+    return i;
+  }
+
+  // 目标是不是已经在【它该落的那一位】上。RAW 坐标，所有纠正器共用。
+  function topmostAtSlot(cap, ids, id, slot) {
+    return steadyRawIndex(cap, id) === slot;
+  }
+
+  // 刚落位的新主会话占住基准槽（无锁 raw[前缀长度]，有锁 raw[前缀长度+1]），
+  // 别的纠正器不得把它顶下去：运行中会话上浮、新置顶补位遇到它都往后让一位。
+  // 只在它仍在本趟置顶顺序里时生效；用户取消置顶后自然失效。
+  function newMainTopId(cap, ids, lockSlot) {
+    if (typeof newMainState === 'undefined' || !newMainState || !newMainState.priorityId) return '';
+    var want = newMainState.priorityId;
+    var slot = topmostBaseSlot(cap) + (lockSlot.lock === want ? 0 : lockSlot.slot);
+    return topmostAtSlot(cap, ids, want, slot) ? want : '';
+  }
+
+  function topmostTargetSlot(cap, ids, id, lockSlot) {
+    var slot = topmostBaseSlot(cap) + lockSlot.slot;
+    var topId = newMainTopId(cap, ids, lockSlot);
+    if (!topId || topId === lockSlot.lock || id === topId) return slot;
+    return slot + 1;
   }
 
   // ---------------------------------------------------------------------
@@ -2632,7 +2693,8 @@ function __mmxStatusMain(cfg) {
     if (autoTopPending) {
       // 待办的落点前提是否还成立？锁顶出现 / 释放 / 切换都会改落点，而那不是我们
       // 造成的失败：前提变了就【不判定、不扣费】，只把待办重新指向新落点。
-      var pendSame = autoTopPending.slot === lockSlot.slot
+      var autoPendingSlot = topmostTargetSlot(cap, ids, autoTopPending.id, lockSlot);
+      var pendSame = autoTopPending.slot === autoPendingSlot
         && autoTopPending.lock === (lockSlot.lock || '');
       if (lockSlot.lock && autoTopPending.id === lockSlot.lock) {
         // 待办的目标就是锁顶自己。锁顶已经把它按在 raw[0]，那一次写【成了】——
@@ -2641,7 +2703,7 @@ function __mmxStatusMain(cfg) {
         // 照常挑选别的新成员。
         autoTopPending = null;
         autoTopState.lastReason = 'lock-absorbed';
-      } else if (topmostAtSlot(cap, ids, autoTopPending.id, lockSlot.slot)) {
+      } else if (topmostAtSlot(cap, ids, autoTopPending.id, autoPendingSlot)) {
         autoTopIds = ids.slice();
         autoTopPending = null;
         autoTopState.confirmed++;
@@ -2663,7 +2725,7 @@ function __mmxStatusMain(cfg) {
             autoTopState.failed++;
           }
         }
-        autoTopPending.slot = lockSlot.slot;
+        autoTopPending.slot = autoPendingSlot;
         autoTopPending.lock = lockSlot.lock || '';
         autoTopState.lastReason = 'slot-changed';
       } else if (hostCallBusy()) {
@@ -2738,7 +2800,8 @@ function __mmxStatusMain(cfg) {
     }
     // 目标已经在【它该落的那一位】上：无锁 = 置顶区最顶，有锁 = 紧跟锁顶之后。
     // 一次写都不做（也不消耗预算）。
-    if (topmostAtSlot(cap, ids, ids[pick], lockSlot.slot)) {
+    var autoSlot = topmostTargetSlot(cap, ids, ids[pick], lockSlot);
+    if (topmostAtSlot(cap, ids, ids[pick], autoSlot)) {
       autoTopState.alreadyTop++;
       autoTopState.lastReason = 'already-top';
       autoTopIds = ids.slice();
@@ -2759,17 +2822,20 @@ function __mmxStatusMain(cfg) {
       autoTopState.lastReason = 'budget-exhausted';
       return;
     }
-    var ticket = hostCallTake();
+    var ticket = hostCallTakeTimed(function () {
+      autoTopState.blocked++;
+      autoTopState.lastReason = 'host-timeout';
+    });
     // 闸被别人占着：一次宿主写都不发生，但这一次变化【留在待办里】，闸一释放就补。
     if (!ticket) {
       autoTopState.blocked++;
       autoTopState.lastReason = 'gate-unavailable';
-      autoTopPending = { ids: ids.slice(), id: id, tried: false, slot: lockSlot.slot, lock: lockSlot.lock || '' };
+      autoTopPending = { ids: ids.slice(), id: id, tried: false, slot: autoSlot, lock: lockSlot.lock || '' };
       return;
     }
     // 待办【在调用之前】就记上：同步抛异常、reject、resolve 之后 order 没动，这三
     // 种都要被下一趟认出来，而不是在这一趟就把这次变化吃掉。
-    autoTopPending = { ids: ids.slice(), id: id, tried: true, slot: lockSlot.slot, lock: lockSlot.lock || '' };
+    autoTopPending = { ids: ids.slice(), id: id, tried: true, slot: autoSlot, lock: lockSlot.lock || '' };
     autoTopState.calls++;
     autoTopState.lastReason = 'calling';
     var ret;
@@ -2777,7 +2843,7 @@ function __mmxStatusMain(cfg) {
       // EXACTLY three arguments, and it is the SAME single write the other two
       // entries use. No index means "append", which is the bug being corrected.
       // 落点：无锁 = 0，锁顶已证实在 raw[0] = 1（锁保持第一，目标紧跟其后）。
-      ret = cap.fn(id, true, lockSlot.slot);
+      ret = cap.fn(id, true, autoSlot);
     } catch (e) {
       hostCallRelease(ticket);
       autoTopState.blocked++;
@@ -2788,10 +2854,10 @@ function __mmxStatusMain(cfg) {
     // worked": 这里【不】推进基线、也【不】扣预算，落位与否留给下一趟确认。闸由它
     // 自己的结算释放，而且只释放它自己那一张票。
     Promise.resolve(ret).then(function () {
-      hostCallRelease(ticket);
+      if (!hostCallRelease(ticket)) return;
       autoTopState.lastReason = 'host-returned';
     }, function () {
-      hostCallRelease(ticket);
+      if (!hostCallRelease(ticket)) return;
       autoTopState.blocked++;
       autoTopState.lastReason = 'host-rejected';
     });
@@ -2984,11 +3050,14 @@ function __mmxStatusMain(cfg) {
         return;
       }
       var hasLock = !!(lockSlot && lockSlot.lock);
-      // running 组：当前 bucket=running 的置顶会话，排除锁顶自身，保持宿主相对顺序。
+      var topId = newMainTopId(cap, ids, lockSlot);
+      if (hasLock && topId === lockSlot.lock) topId = '';
+      // running 组：当前 bucket=running 的置顶会话，排除锁顶自身与新主会话，保持宿主相对顺序。
       var group = [];
       for (var g = 0; g < next.length; g++) {
         if (!next[g].running) continue;
         if (hasLock && next[g].id === lockSlot.lock) continue;
+        if (topId && next[g].id === topId) continue;
         group.push(next[g].id);
       }
       // 上一趟的稳态待办：落位了就销账（该 id 的连续失败计数清零），没落位就扣一格
@@ -3008,7 +3077,7 @@ function __mmxStatusMain(cfg) {
       }
       // 没有运行中的置顶会话：无事可做，零写。
       if (!group.length) return;
-      var base = hasLock ? 1 : 0;
+      var base = topmostBaseSlot(cap) + (hasLock ? 1 : 0) + (topId ? 1 : 0);
       // 第三参 activeMeta：daemon 下发的活跃运行记录（{ id, activeRunningSequence,
       // activeRunningSinceMs, sortable } 数组）。接了（非 undefined/null）才按序列排
       // running 组；没接（旧调用方）保留旧宿主相对序语义。
@@ -3113,7 +3182,9 @@ function __mmxStatusMain(cfg) {
         return;
       }
       // 与「到最顶」菜单项、红色锁顶按钮、上升沿共用同一把闸。谁先拿到谁写。
-      var ticket = hostCallTake();
+      var ticket = hostCallTakeTimed(function () {
+        promoteState.steadyLastReason = 'steady-host-timeout';
+      });
       if (!ticket) {
         steadyPending = { id: candId, slot: candSlot, tried: false };
         promoteState.steadyLastReason = 'steady-gate-unavailable';
@@ -3135,10 +3206,10 @@ function __mmxStatusMain(cfg) {
       // A resolved promise means "the host finished handling it", never "it
       // worked": 这里【不】销账，落位与否留给下一趟确认。
       Promise.resolve(ret).then(function () {
-        hostCallRelease(ticket);
+        if (!hostCallRelease(ticket)) return;
         promoteState.steadyLastReason = 'steady-host-returned';
       }, function () {
-        hostCallRelease(ticket);
+        if (!hostCallRelease(ticket)) return;
         promoteState.steadyLastReason = 'steady-host-rejected';
       });
     } catch (e) {
@@ -3227,7 +3298,8 @@ function __mmxStatusMain(cfg) {
       if (promotePending) {
         // 落点前提是否还成立？锁顶出现 / 释放 / 切换都会改落点，而那不是我们造成的
         // 失败：前提变了就【不判定、不扣费】，只把待办重新指向新落点。
-        var pendSame = promotePending.slot === lockSlot.slot
+        var pendingSlot = topmostTargetSlot(cap, ids, promotePending.id, lockSlot);
+        var pendSame = promotePending.slot === pendingSlot
           && promotePending.lock === (lockSlot.lock || '');
         if (lockSlot.lock && promotePending.id === lockSlot.lock) {
           // 待办的目标就是锁顶自己。锁顶已经把它按在 raw[0]，那一次上浮【成了】——
@@ -3236,7 +3308,7 @@ function __mmxStatusMain(cfg) {
           // 挑选别的升沿。
           promotePending = null;
           promoteState.lastReason = 'lock-absorbed';
-        } else if (topmostAtSlot(cap, ids, promotePending.id, lockSlot.slot)) {
+        } else if (topmostAtSlot(cap, ids, promotePending.id, pendingSlot)) {
           promotePrev = next;
           promotePending = null;
           promoteState.confirmed++;
@@ -3257,7 +3329,7 @@ function __mmxStatusMain(cfg) {
               promoteState.failed++;
             }
           }
-          promotePending.slot = lockSlot.slot;
+          promotePending.slot = pendingSlot;
           promotePending.lock = lockSlot.lock || '';
           promoteState.lastReason = 'slot-changed';
         } else if (hostCallBusy()) {
@@ -3303,9 +3375,10 @@ function __mmxStatusMain(cfg) {
       if (cand < 0) { promoteState.noChange++; promotePrev = next; return; }
       promoteState.changes++;
       var id = next[cand].id;
+      var promoteSlot = topmostTargetSlot(cap, ids, id, lockSlot);
       // 已经在【它该落的那一位】上的那一项什么也不做，也不消耗预算：无锁 = 置顶区
-      // 最顶，有锁 = 紧跟锁顶之后。
-      if (topmostAtSlot(cap, ids, id, lockSlot.slot)) {
+      // 最顶，有锁 = 紧跟锁顶之后，新主会话在场时再让一位。
+      if (topmostAtSlot(cap, ids, id, promoteSlot)) {
         promoteState.alreadyTop++;
         promotePrev = next;
         promoteState.lastReason = 'already-top';
@@ -3344,24 +3417,27 @@ function __mmxStatusMain(cfg) {
       // 与「到最顶」菜单项、红色锁顶按钮、自动到顶同一把闸。谁先拿到谁写，
       // 这一趟另一个放弃（null 意味着零宿主写，不排队）。但【放弃不等于消费】：升沿
       // 留在待办里，闸一空闲的下一趟补上，形状与 24 段让位时留待办同一条。
-      var ticket = hostCallTake();
+      var ticket = hostCallTakeTimed(function () {
+        promoteState.blocked++;
+        promoteState.lastReason = 'host-timeout';
+      });
       if (!ticket) {
         promoteState.blocked++;
         promoteState.lastReason = 'gate-unavailable';
-        promotePending = { ids: ids.slice(), id: id, tried: false, slot: lockSlot.slot, lock: lockSlot.lock || '' };
+        promotePending = { ids: ids.slice(), id: id, tried: false, slot: promoteSlot, lock: lockSlot.lock || '' };
         return;
       }
       promoteState.budget = rt.budget;
       promoteState.calls++;
       promoteState.lastReason = 'calling';
-      promotePending = { ids: ids.slice(), id: id, tried: true, slot: lockSlot.slot, lock: lockSlot.lock || '' };
+      promotePending = { ids: ids.slice(), id: id, tried: true, slot: promoteSlot, lock: lockSlot.lock || '' };
       var ret;
       try {
         // EXACTLY three arguments, and it is the SAME single write the other three
         // entries use. No index means "append", which is the bug being corrected.
         // 落点：无锁 = 0，锁顶已证实在 raw[0] = 1（锁保持第一，目标紧跟其后）。
         wrote = true;
-        ret = cap.fn(id, true, lockSlot.slot);
+        ret = cap.fn(id, true, promoteSlot);
       } catch (e) {
         hostCallRelease(ticket);
         promoteState.blocked++;
@@ -3372,10 +3448,10 @@ function __mmxStatusMain(cfg) {
       // worked": 这里【不】推进基线、也【不】扣预算，落位与否留给下一趟确认。闸由
       // 它自己的结算释放，而且只释放它自己那一张票。
       Promise.resolve(ret).then(function () {
-        hostCallRelease(ticket);
+        if (!hostCallRelease(ticket)) return;
         promoteState.lastReason = 'host-returned';
       }, function () {
-        hostCallRelease(ticket);
+        if (!hostCallRelease(ticket)) return;
         promoteState.blocked++;
         promoteState.lastReason = 'host-rejected';
       });
@@ -3392,6 +3468,254 @@ function __mmxStatusMain(cfg) {
         try { promoteSteadyPass(cap, ids, next, lockSlot, activeMeta); }
         catch (e) { promoteState.steadyLastReason = 'steady-threw'; }
       }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 新建对话 / 重新开始对话的本地可见主会话：收到 daemon 的 newMainSessions
+  // 后自动置顶到置顶区最上方（有锁顶时紧跟锁顶之后）。
+  // -------------------------------------------------------------------------
+  // 只走宿主已有的 handlePinSession 三参写点，不搬宿主 DOM，不写数据库，
+  // 也不另造行，因此置顶后的状态点、背景色、running/waiting 仍由既有状态链
+  // 统一渲染。候选必须同时满足：daemon 载荷可信、id 是本地会话形状、页面
+  // 上有实际可见且仍连接的会话行、宿主能力证明可用、非只读。
+  // 回执只确认已经真正落到目标槽位的候选；未知、过期、不可见、失败或被闸
+  // 挡住的候选一律不确认，等 daemon 下一趟重发。
+  var NEW_MAIN_MAX_ATTEMPTS = 3;
+  // 失败候选的冷却：冷却后允许新一轮尝试，防止一次瞬时失败把候选永久钉死。
+  var NEW_MAIN_FAILED_RETRY_MS = 60 * 1000;
+  var newMainState = {
+    startedAtMs: 0,
+    sequence: -1,
+    observedAtMs: 0,
+    current: [],
+    records: Object.create(null),
+    priorityId: '',
+    stats: {
+      payloads: 0, calls: 0, landed: 0, alreadyTop: 0, ignored: 0,
+      stale: 0, deferred: 0, refused: 0, failed: 0, lastId: '', lastReason: '',
+    },
+  };
+
+  function newMainSessionsAccept(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    var started = payload.startedAtMs;
+    if (!Number.isSafeInteger(started) || started <= 0) return;
+    var st = newMainState;
+    if (st.startedAtMs !== started) {
+      st.startedAtMs = started;
+      st.sequence = -1;
+      st.observedAtMs = 0;
+      st.current = [];
+      st.records = Object.create(null);
+      st.priorityId = '';
+    }
+    if (payload.available !== true || !Array.isArray(payload.candidates)) {
+      st.current = [];
+      return;
+    }
+    var observed = payload.observedAtMs;
+    if (!Number.isSafeInteger(observed) || observed < started) {
+      st.stats.ignored++;
+      st.stats.lastReason = 'invalid-payload';
+      return;
+    }
+    if (Number.isSafeInteger(payload.sequence)) {
+      if (payload.sequence < 0 || payload.sequence < st.sequence) {
+        st.stats.stale++;
+        st.stats.lastReason = 'stale-payload';
+        return;
+      }
+      st.sequence = payload.sequence;
+    }
+    st.observedAtMs = observed;
+    var seen = Object.create(null);
+    var list = [];
+    for (var i = 0; i < payload.candidates.length; i++) {
+      var c = payload.candidates[i];
+      if (!c || typeof c !== 'object') { st.stats.ignored++; continue; }
+      if (!topmostAutoTopId(c.id)) { st.stats.ignored++; continue; }
+      if (!Number.isSafeInteger(c.createdAtMs)) { st.stats.ignored++; continue; }
+      if (c.createdAtMs < started || c.createdAtMs > observed) {
+        st.stats.stale++;
+        st.stats.lastReason = 'stale-candidate';
+        continue;
+      }
+      if (seen[c.id]) continue;
+      seen[c.id] = true;
+      list.push({ id: c.id, createdAtMs: c.createdAtMs });
+    }
+    for (var rid in st.records) if (!seen[rid]) delete st.records[rid];
+    st.current = list;
+    st.stats.payloads++;
+  }
+
+  function newMainSessionsReceipt() {
+    var st = newMainState;
+    var ack = [];
+    for (var i = 0; i < st.current.length; i++) {
+      var rec = st.records[st.current[i].id];
+      if (rec && rec.status === 'done') ack.push(st.current[i].id);
+    }
+    return { startedAtMs: st.startedAtMs, acknowledged: ack };
+  }
+
+  // READ ONLY 脱敏快照：newMain() 诊断用，只带白名单字段，不回传标题、消息、token 或数据库内容。
+  function newMainSessionsSnapshot() {
+    var st = newMainState;
+    var records = {};
+    for (var id in st.records) {
+      var rec = st.records[id];
+      records[id] = { status: rec.status, attempts: rec.attempts, reason: rec.reason, awaiting: rec.awaiting };
+    }
+    var stats = {};
+    for (var k in st.stats) stats[k] = st.stats[k];
+    return {
+      startedAtMs: st.startedAtMs,
+      sequence: st.sequence,
+      observedAtMs: st.observedAtMs,
+      current: st.current.map(function (c) { return { id: c.id, createdAtMs: c.createdAtMs }; }),
+      records: records,
+      stats: stats,
+    };
+  }
+
+  function newMainSessionsTick() {
+    if (disposed) return;
+    var st = newMainState;
+    if (!st.current.length) return;
+    if (typeof superStartPaused === 'function' && superStartPaused()) {
+      st.stats.deferred++;
+      st.stats.lastReason = 'paused';
+      return;
+    }
+    var rows = null;
+    for (var i = 0; i < st.current.length; i++) {
+      var cand = st.current[i];
+      var id = cand.id;
+      var rec = st.records[id];
+      if (!rec) {
+        rec = st.records[id] = {
+          id: id, createdAtMs: cand.createdAtMs, status: 'new',
+          attempts: 0, awaiting: false, ticket: null, failedAtMs: 0, reason: '',
+        };
+      }
+      if (rec.status === 'done') continue;
+      if (!rows) rows = document.querySelectorAll('[data-session-id]');
+      var row = null;
+      for (var r = 0; r < rows.length; r++) {
+        var el = rows[r];
+        if (!el || typeof el.getAttribute !== 'function') continue;
+        if (el.getAttribute('data-session-id') !== id) continue;
+        if (el.isConnected === false) continue;
+        if (!elementIsVisible(el)) continue;
+        row = el;
+        break;
+      }
+      if (!row) { rec.reason = 'not-visible'; st.stats.ignored++; continue; }
+      var cap = topmostCapability(row);
+      if (!cap || !cap.available || !cap.order || !isArray(cap.order) ||
+          typeof cap.fn !== 'function' || typeof cap.probe !== 'function') {
+        rec.reason = (cap && cap.reason) || 'no-capability';
+        if (rec.reason === 'readonly-session') st.stats.refused++;
+        else st.stats.deferred++;
+        continue;
+      }
+      var ro;
+      try { ro = !!cap.probe(id, cap.source); } catch (e) { ro = true; }
+      if (ro) { rec.reason = 'readonly-session'; st.stats.refused++; continue; }
+      var lockSlot = topmostLockSlot(cap);
+      if (lockSlot.blocked) {
+        rec.reason = 'toplock-' + lockSlot.blocked;
+        st.stats.deferred++;
+        continue;
+      }
+      // 判位以宿主 order 为唯一真相：一律 RAW 下标，非 session 前缀原地保留，
+      // 目标槽 = 前缀长度 + 锁顶偏移。已在目标槽位 = 已应用。新候选即使在置顶
+      // 区别处（如宿主把新会话默认插到第 6 位）也要用同一三参写点移到目标槽位；
+      // 只有无关会话或非 newMainSessions 候选才不强搬，本函数不遍历它们。
+      var ids = [];
+      for (var k = 0; k < cap.order.length; k++) {
+        var it = cap.order[k];
+        if (it && it.type === 'session' && it.id != null) ids.push(String(it.id));
+      }
+      if (lockSlot.lock && id === lockSlot.lock) {
+        // 锁顶已经停在 raw[0]：候选就是它时不能再写一次 slot 1，否则会把锁顶挪走。
+        rec.status = 'done';
+        rec.reason = 'lock-absorbed';
+        st.stats.alreadyTop++;
+        st.priorityId = id;
+        continue;
+      }
+      var targetSlot = topmostBaseSlot(cap) + lockSlot.slot;
+      if (topmostAtSlot(cap, ids, id, targetSlot)) {
+        rec.status = 'done';
+        rec.reason = rec.attempts ? 'landed' : 'already-top';
+        if (rec.attempts) st.stats.landed++; else st.stats.alreadyTop++;
+        st.priorityId = id;
+        continue;
+      }
+      if (rec.status === 'failed') {
+        if (rec.failedAtMs <= 0 || st.observedAtMs <= 0 ||
+            st.observedAtMs - rec.failedAtMs < NEW_MAIN_FAILED_RETRY_MS) continue;
+        rec.status = 'new';
+        rec.attempts = 0;
+        rec.awaiting = false;
+        rec.failedAtMs = 0;
+        rec.reason = 'retry-after-ttl';
+      }
+      if (rec.awaiting) { rec.reason = 'awaiting-host'; st.stats.deferred++; continue; }
+      if (hostCallBusy()) { rec.reason = 'host-busy'; st.stats.deferred++; continue; }
+      if (rec.attempts >= NEW_MAIN_MAX_ATTEMPTS) {
+        rec.status = 'failed';
+        rec.failedAtMs = st.observedAtMs || 0;
+        rec.reason = 'budget-exhausted';
+        st.stats.failed++;
+        continue;
+      }
+      var ticket = hostCallTakeTimed(function () {
+        if (rec.ticket !== ticket) return;
+        rec.ticket = null;
+        rec.awaiting = false;
+        rec.reason = 'host-timeout';
+        st.stats.failed++;
+      });
+      if (!ticket) { rec.reason = 'gate-unavailable'; st.stats.deferred++; continue; }
+      rec.attempts++;
+      rec.awaiting = true;
+      rec.ticket = ticket;
+      rec.reason = 'sent';
+      st.stats.calls++;
+      st.stats.lastId = id;
+      st.stats.lastReason = 'sent';
+      var ret;
+      try {
+        ret = cap.fn(id, true, targetSlot);
+      } catch (e) {
+        hostCallRelease(ticket);
+        if (rec.ticket === ticket) rec.ticket = null;
+        rec.awaiting = false;
+        rec.reason = 'call-threw';
+        st.stats.failed++;
+        continue;
+      }
+      (function (ticket, rec) {
+        Promise.resolve(ret).then(function () {
+          if (!hostCallRelease(ticket)) return;
+          if (rec.ticket === ticket) {
+            rec.ticket = null;
+            rec.awaiting = false;
+          }
+        }, function () {
+          if (!hostCallRelease(ticket)) return;
+          if (rec.ticket === ticket) {
+            rec.ticket = null;
+            rec.awaiting = false;
+            rec.reason = 'host-rejected';
+          }
+        });
+      })(ticket, rec);
+      break;
     }
   }
 
@@ -3945,7 +4269,9 @@ function __mmxStatusMain(cfg) {
     // one it loaded from the persisted preference and would persist back), not
     // from anything cached here, because the host rolls its array back on
     // failure and a private cache would happily disagree with it forever.
-    var alreadyTop = !!(first && first.type === 'session' && String(first.id) === id);
+    // RAW coordinate: the top slot sits after any non-session prefix.
+    var rawView = { order: order };
+    var alreadyTop = topmostAtSlot(rawView, [], id, topmostBaseSlot(rawView));
     return {
       available: true, reason: alreadyTop ? 'already-top' : 'ok', id: id, source: source,
       alreadyTop: alreadyTop, orderLength: order.length,
@@ -4301,7 +4627,12 @@ function __mmxStatusMain(cfg) {
     // call: busy must not be left set, calls must not be counted, and cap.fn
     // must not run. The user's exit is unaffected: nothing was in flight, and
     // clicking again after the other instance settles is the whole recovery.
-    var ticket = hostCallTake();
+    var ticket = hostCallTakeTimed(function () {
+      if (topmostState.ticket !== ticket) return;
+      topmostState.busy = false;
+      topmostState.ticket = null;
+      topmostState.blocked++;
+    });
     if (!ticket) {
       topmostState.busy = false;
       topmostState.ticket = null;
@@ -4321,10 +4652,10 @@ function __mmxStatusMain(cfg) {
       // EXACTLY three arguments. A missing or defaulted index makes the host
       // append to the end of the pinned order, which is the opposite of what
       // this item promises.
-      ret = cap.fn(sessionId, true, 0);
+      ret = cap.fn(sessionId, true, topmostBaseSlot(cap));
     } catch (e) {
       topmostState.busy = false;
-      hostCallRelease(topmostState.ticket);
+      hostCallRelease(ticket);
       topmostState.ticket = null;
       topmostState.blocked++;
       topmostReason('call-threw');
@@ -4339,14 +4670,18 @@ function __mmxStatusMain(cfg) {
     // toasts on its own. A resolved promise here means "the host finished
     // handling it", NOT "it worked", so nothing is reported as a success.
     Promise.resolve(ret).then(function () {
-      topmostState.busy = false;
-      hostCallRelease(topmostState.ticket);
-      topmostState.ticket = null;
+      if (!hostCallRelease(ticket)) return;
+      if (topmostState.ticket === ticket) {
+        topmostState.busy = false;
+        topmostState.ticket = null;
+      }
       topmostReason('host-returned');
     }, function () {
-      topmostState.busy = false;
-      hostCallRelease(topmostState.ticket);
-      topmostState.ticket = null;
+      if (!hostCallRelease(ticket)) return;
+      if (topmostState.ticket === ticket) {
+        topmostState.busy = false;
+        topmostState.ticket = null;
+      }
       topmostReason('host-rejected');
     });
   }
@@ -5973,10 +6308,12 @@ function __mmxStatusMain(cfg) {
   }
 
   function topLockFinish(gen, ticket, failed) {
+    // Only ever releases ITS OWN ticket. A timed-out or superseded call
+    // settling late no longer owns the gate, so it must not free a newer
+    // call's ticket or touch any state below.
+    if (!hostCallRelease(ticket)) return;
+    if (topLockState.ticket === ticket) topLockState.ticket = null;
     topLockState.busy = false;
-    // Only ever releases ITS OWN ticket. A superseded call settling late must
-    // not free the gate a newer call is holding.
-    hostCallRelease(ticket);
     // 老代次的回执绝不允许污染新意图的状态：只释放闸，其余什么都不改。
     if (gen !== topLockGeneration) return;
     topLockState.confirmTries = 0;
@@ -5994,7 +6331,9 @@ function __mmxStatusMain(cfg) {
 
   // 唯一的写宿主调用点。id、fn、顺序全部来自调用前【这一次】的重新解析。
   function topLockCall(gen, rowEl, id, fn, orderRef) {
-    var ticket = hostCallTake();
+    var ticket = hostCallTakeTimed(function () {
+      topLockFinish(gen, ticket, true);
+    });
     if (!ticket) { topLockState.blocked++; return false; }
     topLockState.busy = true;
     topLockState.ticket = ticket;
@@ -6155,8 +6494,9 @@ function __mmxStatusMain(cfg) {
       topLockReason('busy', 'locked');
       return;
     }
-    if (cap.alreadyTop) {
+    if (cap.alreadyTop && steadyRawIndex(cap, sessionId) === 0) {
       // 首位不写。已经是最顶的时候再调一次 pinSession 就是多余的宿主写入。
+      // 锁顶语义要求 RAW 下标 0：前缀后的首 session 槽（raw[1]）不算首位。
       topLockState.noops++;
       if (!topLockStoreSet(sessionId)) {
         topLockState.blocked++;
@@ -6327,6 +6667,10 @@ function __mmxStatusMain(cfg) {
     // daemon log: what the user asked for, how many restores fired so far,
     // which truncation button (if any) is currently in the DOM, and how many
     // times the user has used the collapse escape hatch.
+    //
+    // The comment above describes pinnedMore below, not newMain.
+    // newMain is a separate read-only snapshot of the auto-pin state.
+    newMain: newMainSessionsSnapshot,
     pinnedMore: function () {
       var f = pinnedTruncButton();
       return {
@@ -6573,6 +6917,11 @@ function __mmxStatusMain(cfg) {
       cfg.status = nextStatus || {};
       // 第三参：daemon 下发的活跃运行元数据，存进 cfg 供 apply() 转发给上浮段。
       // 第二参 newMainSessions 页面侧照旧不读（new-main 语义不动）。
+      // 2026-12-20 更新：第二参已接入 newMainSessionsTick 自动置顶，旧行为不再成立。
+      if (newMainSessions !== undefined) {
+        newMainSessionsAccept(newMainSessions);
+        cfg.newMainSessions = newMainSessions;
+      }
       if (activeRunningMetadata !== undefined) cfg.activeRunningMetadata = activeRunningMetadata;
       if (runningSubagents !== undefined) cfg.runningSubagents = runningSubagents;
       var painted = apply();
@@ -6657,6 +7006,7 @@ function __mmxStatusMain(cfg) {
   };
 
   window[GLOBAL] = api;
+  if (cfg.newMainSessions !== undefined) newMainSessionsAccept(cfg.newMainSessions);
   var initial = apply();
   var collapseResult = enforceNoAutoExpand();
   return { ok: true, initial: initial, collapse: collapseResult, cloud: cloudSub };
@@ -6734,6 +7084,7 @@ export function buildRefreshExpression(statusMap, newMainSessions, activeRunning
   // every old caller (selftest, the offline suites, manual injection) keeps
   // working unchanged; the page side that reads the second argument is a
   // separate change and may simply ignore it until then.
+  // 2026-12-20 更新：页面侧 refresh 已接入第二参（调用 newMainSessionsAccept 并同步 cfg.newMainSessions），不再忽略；单参旧调用仍兼容。
   const args = [JSON.stringify(statusMap)];
   if (newMainSessions !== undefined || activeRunningMetadata !== undefined || runningSubagents !== undefined)
     args.push(JSON.stringify(newMainSessions) ?? 'undefined');

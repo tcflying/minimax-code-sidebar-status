@@ -633,6 +633,17 @@ console.log('\n=== 13. 坏日志不阻颜色；额度耗尽有诊断 ===');
   // 13c 额度诊断出现时，回执过滤照旧有效。
   const removed = feed2.acknowledge([p.candidates[0].id]);
   check('13.8 额度诊断不影响回执过滤', removed === 1 && feed2.snapshot().pending.length === 1);
+  const droppedBefore = feed2.snapshot().detector.overflow.dropped;
+  const removed2 = feed2.acknowledge([p.candidates[1].id]);
+  const rowsNext = [...rows, row({ id: 'mvs_lim00004', createdAtMs: T0 + 1003 })];
+  feed2.observeMetadata(rowsNext, { observedAtMs: T0 + 2030 });
+  const afterAck = feed2.observeMetadata(rowsNext, { observedAtMs: T0 + 2040 });
+  check('13.9 回执释放已确认账本容量，后续新候选仍可交付',
+    removed2 === 1 &&
+    afterAck.candidates.some((c) => c.id === 'mvs_lim00004') &&
+    feed2.snapshot().detector.overflow.dropped === droppedBefore &&
+    feed2.snapshot().detector.retired.some((r) => r.id === 'mvs_lim00001' && r.reason === 'acknowledged'),
+    JSON.stringify(afterAck.candidates) + ' retired=' + JSON.stringify(feed2.snapshot().detector.retired));
 }
 
 console.log(`\npass=${pass} fail=${fail}`);

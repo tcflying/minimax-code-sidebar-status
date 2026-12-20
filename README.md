@@ -3881,3 +3881,34 @@ powershell -NoProfile -File .\src\set-mmx-taskbar-icon.ps1 -TargetProcessId 4858
 - MiniMax Code 官方文档 <https://agent.minimaxi.com/docs/llms.txt>
 
 MIT License.
+
+---
+
+## 21. 新建对话 / 重新开始对话自动置顶（2026-12-20 追加）
+
+**需求**：侧边栏新建对话或“重新开始对话”产生的本地可见主会话，收到 daemon 的 `newMainSessions` 后自动进入置顶区最上方；状态点、背景色、running/waiting 语义复用主会话既有状态链。
+
+**实现**（`src/lib/page-script.mjs`）：
+- `newMainSessionsAccept` 只接收可信载荷：`available === true`、`startedAtMs` 合法、候选 id 为本地主会话形状 `mvs_...`、创建时间落在 `[startedAtMs, observedAtMs]` 内；旧 `sequence` 载荷整包忽略。
+- `newMainSessionsTick` 只处理当前页面上实际可见且仍连接的 `[data-session-id]` 行；复用 `topmostCapability` 证明宿主 `handlePinSession` 可用且非只读，再走既有三参宿主写点置顶，不直接改数据库、不搬宿主 DOM。
+- 落点沿用既有锁顶规则：无锁顶为 slot 0；锁顶证实在 raw[0] 时为 slot 1（锁保持第一，新会话紧跟其后）；证不出锁顶落点时不写。串在 `topLockTick`、`topmostAutoTopTick`、`pinnedPromoteTick` 之后，共用同一把 `hostCallTake` 闸，一趟最多一次宿主写；超级置顶编辑/拖动/菜单打开期间由 `superStartPaused()` 暂停。
+- 回执只确认宿主 order 已证实落在目标槽位的候选；不可见、未知、过期、只读、失败或被闸挡住的候选返回空确认，由 daemon 下一趟重发。已在置顶区别处（可能被手工排序）的候选不强搬、也不确认。
+- bootstrap 注入与周期性 `refresh` 都接入同一套状态机；`apply()` 返回的 `stats.newMainSessions` 供 daemon 回执消费（`{ startedAtMs, acknowledged }`）。
+
+**回归**：新增 `node .\src\test-new-main-apply.mjs`（41 项，行为级切片 + 假 DOM/fake fiber 宿主 + 整页 `api.refresh`/bootstrap 接线；覆盖新建/重新开始候选应用、stale/unknown/不可见/只读/旧 sequence 忽略、幂等重复 delivery、回执只确认真正落位候选、暂停/共享闸/手工排序/锁顶落点、既有状态点与 waiting 渲染）。
+
+**未验证**：真实 MiniMax Code 宿主下的 GUI 点击与 React 重渲染未在本轮执行；离线证据来自切片的出厂代码与仿造宿主调用形状。
+
+**更正（2026-12-20 复查后追加，不改写上文）**：
+- 上文“回执只确认宿主 order 已证实落在目标槽位”在无锁顶 slot 0 时不再用 raw `cap.order` 下标 0 判断，而是复用 `topmostAtSlot` 的会话项判据：`order` 混入非 session 项时，候选是第一个 session 即确认；候选位于会话序更靠后的位置仍视为已在置顶区别处，不强搬也不确认。
+- 上文“由 daemon 下一趟重发”描述不准确：页面侧每个候选最多 3 次宿主写，达到上限记 `failed`；需等后续载荷的 `observedAtMs` 前进至少 60 秒（冷却 TTL）后才重新尝试。只读、失败、被手工排在别处的候选不会因此被当成成功确认。
+- daemon 侧未回执的 pending 以首次入队成功观测为起点有 15 分钟有界 TTL；过期后从 pending 撤回，并在 detector 账本标记 `retired`（不再重放，也不占 `maxTracked` 容量），因此失败/只读/别处候选不会永久占满槽位阻塞后续新候选。
+- 更正：上文第 21 节“回归”项数应为 48（`node .\src\test-new-main-apply.mjs` 实际 48 项），非 41 项。
+- 更正（2026-12-20 真实验收后追加，不改写上文）：上文“已在置顶区别处的候选不强搬、也不确认”只适用于无关会话或非本次 daemon `newMainSessions` 候选；本次新候选若已在置顶区别处（实测宿主默认排在 pinned 第 6 位），仍用同一三参宿主写点 `handlePinSession(id, true, lockSlot.slot)` 移到目标槽位并回执确认。`node .\src\test-new-main-apply.mjs` 相应改为 50 项（新增候选已在 pinned slot 5 首次移到 slot 0、下一 tick 确认的离线用例）。
+- 更正（2026-12-20 追加）：`node .\src\test-new-main-apply.mjs` 当前为 52 项（上文两处 48/50 项为历史记录，保留不改写）。
+- 只读诊断字段（2026-12-20 追加）：`window.__mmxStatus.newMain()` 返回脱敏状态 `startedAtMs/sequence/observedAtMs/current[{id,createdAtMs}]/records[status,attempts,reason,awaiting]/stats`（不含标题、消息、token 或数据库内容），且 `refresh` 收到第二参时把同一 payload 同步到 `cfg.newMainSessions` 仅作诊断快照。
+- 更正（2026-12-20 终审后追加，不改写上文）：`newMainSessions` 候选即使已位于其他 pinned 槽位，也会移动到目标槽位并回执确认；普通无关会话仍不强搬、不确认。
+- 更正（2026-12-20 终审后追加，不改写上文）：`sequence` 只拒绝小于当前 `sequence` 的旧 payload（负值同样拒绝）；payload 缺失 `sequence` 时按当前兼容路径处理，不因缺少该字段而丢弃。
+- 更正（2026-12-20 回归修复后追加）：`node .\src\test-new-main-apply.mjs` 当前为 83 项（41/48/50/52/63 项均为历史记录，保留不改写）；新增 10.1–10.11 覆盖 `observedAtMs` 畸形/越界载荷拒绝、宿主闸 15 秒超时释放与晚到结果隔离、一次 `apply` 最多一次宿主写；新增 16.1–16.6 覆盖非 session 前缀下 running 上浮与新置顶补位统一为 RAW 坐标。
+- 更正真实 GUI/slot 口径：`restart-copy-live-rerun.out` 记录的 `hostPinnedDomIndex=5`（即“pinned 第 6 位”）是修复前旧口径；最新真实验收 `restart-copy-live-postdeploy.out` 与 `postdeploy-newmain-state.out` 显示新会话 `mvs_cf9cd4de166b4e10940a3762fc82c121` 落到宿主 pinned DOM 下标 0（`hostPinnedDomIndex=0`、`newIdPinnedFirstHostDom=true`），`newMain.stats.calls=1/landed=1`、`topmost.reason=already-top`、`orderFirst=session:mvs_cf9cd4de166b4e10940a3762fc82c121`。可见序仍可能被超级置顶占首（`newIdPinnedFirstVisible=false`、`visiblePinnedIndex=16`），slot 0 判定依据是宿主会话序。
+- 更正（最终部署后真实复制验收追加，不改写上文）：新会话 `mvs_472d9025b2034e2ab5aed5b227cd88a3` 在最终部署后真实复制验收中，10 秒后 `hostPinnedDomIndex=0`、`newIdPinnedFirstHostDom=true`、`newIdInPinnedSection=true`、`newIdVisible=true`；`newIdPinnedFirstVisible=false`、`visiblePinnedIndex=16`，可见序首位是 super 置顶会话 `mvs_d67b5cdd69024f32b1145f0eeed69f1c`。部署门禁 `ok=true`，新 daemon PID=21596，主程序 PID=18472 未变。slot 0 以 `hostPinnedDomIndex`/宿主会话序判定，可见序被 super 置顶占首不代表失败。

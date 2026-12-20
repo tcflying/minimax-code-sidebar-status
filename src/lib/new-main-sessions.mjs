@@ -62,6 +62,7 @@ const STATE = {
   CONFIRMED: 'confirmed', // reported once, never again
   EXPIRED: 'expired', // the deadline for the second read passed
   TOMBSTONE: 'tombstone', // metadata changed after it became a candidate
+  RETIRED: 'retired', // an unacknowledged delivery expired and must not be replayed
 };
 
 /**
@@ -159,6 +160,7 @@ export function createNewMainSessionDetector({
   const deferredCounts = new Map();
   const overflowSamples = [];
   let seeded = false;
+  let retiredCount = 0;
   let observeCount = 0;
   let lastSuccessfulAtMs = null;
   let overflowDropped = 0;
@@ -326,7 +328,7 @@ export function createNewMainSessionDetector({
       // Eligible. At the ledger limit, fail closed: the id is dropped and
       // reported instead of evicting an older entry -- evicting a judged id
       // would let it be judged again later and reported twice.
-      if (ledger.size >= maxTracked) {
+      if (ledger.size - retiredCount >= maxTracked) {
         overflowDropped++;
         droppedNow++;
         if (overflowSamples.length < 20) overflowSamples.push(r.id);
@@ -363,8 +365,30 @@ export function createNewMainSessionDetector({
     };
   }
 
+  /**
+   * Stop counting a delivered/withdrawn id against the bounded capacity.
+   * Only CONFIRMED records can be retired; candidates, expired and tombstone
+   * records keep their state and are not counted. A retired record keeps its
+   * ledger entry (so the same id is never judged/reported twice) but no longer
+   * consumes the bounded capacity.
+   */
+  function retire(ids, reason) {
+    if (!Array.isArray(ids)) return 0;
+    let retired = 0;
+    for (const id of ids) {
+      const rec = ledger.get(id);
+      if (!rec || rec.state !== STATE.CONFIRMED) continue;
+      rec.state = STATE.RETIRED;
+      rec.reason = typeof reason === 'string' && reason ? reason : 'pending-ttl-expired';
+      retiredCount += 1;
+      retired++;
+    }
+    return retired;
+  }
+
   /** Serialisable state summary. Read-only. */
   function snapshot() {
+    const retired = [];
     const confirmed = [];
     const candidates = [];
     const expired = [];
@@ -378,6 +402,8 @@ export function createNewMainSessionDetector({
         expired.push({ id: rec.id, createdAtMs: rec.createdAtMs, reason: rec.reason });
       } else if (rec.state === STATE.TOMBSTONE) {
         tombstones.push({ id: rec.id, createdAtMs: rec.createdAtMs, reason: rec.reason });
+      } else if (rec.state === STATE.RETIRED) {
+        retired.push({ id: rec.id, createdAtMs: rec.createdAtMs, reason: rec.reason });
       }
     }
     return {
@@ -390,6 +416,7 @@ export function createNewMainSessionDetector({
       candidates,
       expired,
       tombstones,
+      retired,
       rejected: counts(rejectedCounts),
       deferred: counts(deferredCounts),
       overflow: {
@@ -400,5 +427,5 @@ export function createNewMainSessionDetector({
     };
   }
 
-  return { observe, snapshot };
+  return { observe, retire, snapshot };
 }

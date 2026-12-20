@@ -2950,6 +2950,7 @@ function makeLockMenuPage(opts = {}) {
     + ' ? function (cap, status) { return pinnedPromoteTick(cap, status); } : null,' +
     '  promoteArmed: typeof pinnedPromoteTick === "function",' +
     '  lockState: topLockState, lockView: topmostLockView,' +
+    '  onTopmostActivate: function (ev, li, row, id) { return onTopmostActivate(ev, li, row, id); },' +
     '  autoState: autoTopState, autoKey: TOPMOST_AUTOTOP_KEY, autoMax: TOPMOST_AUTOTOP_MAX,' +
     '  promoteState: typeof promoteState === "object" ? promoteState : null,' +
     // typeof guards, so a shipped source WITHOUT the feature yields
@@ -3575,7 +3576,7 @@ console.log('\n=== 24. 自动到最顶：新成员不在首位就补一次三参
   check('24.16 自动到顶这一段在出厂里', cut >= 0 && endCut > cut, 'cut=' + cut);
   check('24.16 它自己只有那一个三参写点，且经由能力解析出来的 cap.fn',
     (body.match(/\.fn\(/g) || []).length === 1
-    && body.indexOf('cap.fn(id, true, lockSlot.slot)') >= 0,
+    && body.indexOf('cap.fn(id, true, autoSlot)') >= 0,
     'writes=' + (body.match(/\.fn\(/g) || []).length);
   check('24.16 它不碰 DOM 行序（无 insertBefore / appendChild / removeChild）',
     !/insertBefore|appendChild|removeChild/.test(body), 'dom-writes');
@@ -4289,7 +4290,7 @@ console.log('\n=== 26. 活动会话上浮：置顶项开始对话就补一次三
   const body = cut < 0 ? '' : BLOCK.slice(cut, endCut < 0 ? cut : endCut + 4);
   check('26.13 上浮这一段在出厂里', cut >= 0 && endCut > cut, 'cut=' + cut);
   check('26.13 它自己只有那一个三参写点，且经由能力解析出来的 cap.fn',
-    (body.match(/\.fn\(/g) || []).length === 1 && body.indexOf('cap.fn(id, true, lockSlot.slot)') >= 0,
+    (body.match(/\.fn\(/g) || []).length === 1 && body.indexOf('cap.fn(id, true, promoteSlot)') >= 0,
     'writes=' + (body.match(/\.fn\(/g) || []).length);
   check('26.13 它不碰 DOM 行序（无 insertBefore / appendChild / removeChild）',
     !/insertBefore|appendChild|removeChild/.test(body), 'dom-writes');
@@ -4390,6 +4391,63 @@ console.log('\n=== 26. 活动会话上浮：置顶项开始对话就补一次三
         && A.p.api.promoteState.changes === 1
         && JSON.stringify(A.host.calls[0]) === JSON.stringify(['mvs_c', true, 0]);
     })()), 'control=running');
+}
+
+console.log('\n=== 27. 非 session 前缀：RAW 坐标 alreadyTop 与锁顶 raw0 ===');
+{
+  const prefixOrder = () => [{ type: 'folder', id: 'grp' }, ref('mvs_A'), ref('mvs_B')];
+  {
+    const p = makePage();
+    const host = makeHost({ order: prefixOrder() });
+    const { rowEl } = makeRow(p, 'mvs_A', host);
+    const cap = p.api.topmostCapability(rowEl);
+    check('27.1 前缀后首 session 槽（raw[1]）判定 already-top',
+      cap.available === true && cap.alreadyTop === true && cap.reason === 'already-top',
+      `alreadyTop=${cap.alreadyTop} reason=${cap.reason}`);
+    p.api.onTopmostActivate({ isTrusted: true }, rowEl, rowEl, 'mvs_A');
+    check('27.1 点击已在首 session 槽的那一项：no-op、零宿主写',
+      host.calls.length === 0 && p.api.state.noops === 1 && p.api.state.lastReason === 'already-top',
+      `calls=${JSON.stringify(host.calls)} noops=${p.api.state.noops} lastReason=${p.api.state.lastReason}`);
+  }
+  {
+    const p = makePage();
+    const host = makeHost({ order: prefixOrder() });
+    const { rowEl } = makeRow(p, 'mvs_B', host);
+    const cap = p.api.topmostCapability(rowEl);
+    check('27.2 前缀后非首 session 不误判 already-top',
+      cap.available === true && cap.alreadyTop === false && cap.reason === 'ok',
+      `alreadyTop=${cap.alreadyTop} reason=${cap.reason}`);
+  }
+  {
+    const p = makePage();
+    const host = makeHost({ order: [ref('mvs_a'), ref('mvs_b'), ref('mvs_c')] });
+    const { rowEl } = makeRow(p, 'mvs_a', host);
+    const cap = p.api.topmostCapability(rowEl);
+    check('27.3 无前缀 raw[0] 仍是 already-top（既有行为不变）',
+      cap.alreadyTop === true && cap.reason === 'already-top',
+      `alreadyTop=${cap.alreadyTop} reason=${cap.reason}`);
+  }
+  {
+    const p = makeLockMenuPage();
+    const host = makeHost({ order: prefixOrder() });
+    const { rowEl } = makeRow(p, 'mvs_A', host);
+    p.api.lockView.id = 'mvs_A';
+    p.api.onTopmostActivate({ isTrusted: true }, rowEl, rowEl, 'mvs_A');
+    check('27.4 锁顶候选点「到最顶」：零宿主写，不把锁顶写到 raw[1]',
+      host.calls.length === 0,
+      `calls=${JSON.stringify(host.calls)}`);
+  }
+  {
+    const L = lockMenu({ id: 'mvs_A', host: { order: prefixOrder() } });
+    if (L.ok) {
+      clickOn(L.lock);
+      check('27.5 锁顶语义仍要求 raw[0]：前缀后 raw[1] 的锁顶候选写回 raw[0]',
+        L.host.calls.length === 1 && JSON.stringify(L.host.calls[0]) === JSON.stringify(['mvs_A', true, 0]),
+        `calls=${JSON.stringify(L.host.calls)}`);
+    } else {
+      check('27.5 前置：锁顶菜单页面可用', false, L.why);
+    }
+  }
 }
 
 console.log(`
