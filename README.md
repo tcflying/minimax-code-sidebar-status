@@ -3912,3 +3912,13 @@ MIT License.
 - 更正（2026-12-20 回归修复后追加）：`node .\src\test-new-main-apply.mjs` 当前为 83 项（41/48/50/52/63 项均为历史记录，保留不改写）；新增 10.1–10.11 覆盖 `observedAtMs` 畸形/越界载荷拒绝、宿主闸 15 秒超时释放与晚到结果隔离、一次 `apply` 最多一次宿主写；新增 16.1–16.6 覆盖非 session 前缀下 running 上浮与新置顶补位统一为 RAW 坐标。
 - 更正真实 GUI/slot 口径：`restart-copy-live-rerun.out` 记录的 `hostPinnedDomIndex=5`（即“pinned 第 6 位”）是修复前旧口径；最新真实验收 `restart-copy-live-postdeploy.out` 与 `postdeploy-newmain-state.out` 显示新会话 `mvs_cf9cd4de166b4e10940a3762fc82c121` 落到宿主 pinned DOM 下标 0（`hostPinnedDomIndex=0`、`newIdPinnedFirstHostDom=true`），`newMain.stats.calls=1/landed=1`、`topmost.reason=already-top`、`orderFirst=session:mvs_cf9cd4de166b4e10940a3762fc82c121`。可见序仍可能被超级置顶占首（`newIdPinnedFirstVisible=false`、`visiblePinnedIndex=16`），slot 0 判定依据是宿主会话序。
 - 更正（最终部署后真实复制验收追加，不改写上文）：新会话 `mvs_472d9025b2034e2ab5aed5b227cd88a3` 在最终部署后真实复制验收中，10 秒后 `hostPinnedDomIndex=0`、`newIdPinnedFirstHostDom=true`、`newIdInPinnedSection=true`、`newIdVisible=true`；`newIdPinnedFirstVisible=false`、`visiblePinnedIndex=16`，可见序首位是 super 置顶会话 `mvs_d67b5cdd69024f32b1145f0eeed69f1c`。部署门禁 `ok=true`，新 daemon PID=21596，主程序 PID=18472 未变。slot 0 以 `hostPinnedDomIndex`/宿主会话序判定，可见序被 super 置顶占首不代表失败。
+
+## 22. 隐藏侧边对话映射到主会话（2026-12-22 追加）
+
+右侧「侧边对话」（side chat）在数据库里是隐藏分支会话（`visibility='hidden'`、`session_type='branch'`），侧栏没有它的行。`src/lib/status-db.mjs` 每轮 refresh 用独立窄查询 `SIDE_CHAT_SQL`（`archived=0` 且 `visibility != 'visible'` 且 `extra_data_json LIKE '%sideChatOrigin%'`）读取它，再把 `extra_data_json.sideChatOrigin.mainSessionId` 指向的**可见主会话**当作承载行：
+
+- 隐藏侧边对话的 running / waiting 会映射到主会话：`snapshot()` 里主会话显示 running / waiting，统计条计入、运行时自动上浮/升顶生效；侧边对话自己的 bucket 不变。
+- `activeRunningMetadata()` 为主会话派生一条可排序记录（同一主会话只有一条；主会话自身 LIVE error 时 bucket 保持 error，不派生；主会话自己在跑时只在 sortable 记录之间取较晚 `activeRunningSinceMs`，相同取较大 seq，非 sortable 记录的字段绝不被提升为 sortable）。
+- 只映射活跃态：侧边对话的 error / paused / done 不覆盖主会话状态；多侧边对话映射同一主会话时 running 优先于 waiting。
+- 已「提升为普通会话」的可见会话（`visibility='visible'`，哪怕仍带 `sideChatOrigin`）不映射，避免双计；坏 JSON、缺字段、自引用、origin 缺失/不可见/归档一律静默忽略。
+- 只读：不改数据库、不改 schema、不给侧栏新增行、不新增页面字段。回归见 `src/test-side-chat-origin.mjs`。

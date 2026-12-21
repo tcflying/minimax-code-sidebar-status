@@ -78,6 +78,7 @@ function stubDb({ rows = [], waiting = new Map(), failAll = false, failWaiting =
   db._stmtChildRunning = { all: () => [] };
   db._stmtBgRunning = { all: () => [] };
   db._stmtActiveRunning = { all: () => [] };
+  db._stmtSideChat = { all: () => [] };
   db.collectWaiting = () => {
     if (failWaiting) throw new Error('sqlite: waiting query failed');
     return waiting;

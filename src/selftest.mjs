@@ -197,13 +197,34 @@ const snapKeys = Object.keys(snap);
 check('snapshot 只含非 idle', snapKeys.every((k) => snap[k] !== 'idle'), `${snapKeys.length} 条`);
 check('snapshot 值都是合法 bucket', snapKeys.every((k) => Object.values(BUCKET).includes(snap[k])));
 
-// spot check: every running row must have status 'started'
+// spot check: every running row must be started, or be a visible origin whose
+// hidden side chat is actually started (see SIDE_CHAT_SQL mapping)
+const isLiveError = (r) => !!r && r.bucket === BUCKET.error &&
+  (r.status === 'error' || r.status === 'failed');
+const runningSideOrigins = new Set();
+for (const [sideId, originId] of (db._sideChatOrigins || new Map())) {
+  const side = db._map.get(sideId);
+  if (side && side.status === 'started') runningSideOrigins.add(originId);
+}
 const runningRows = [...db._map.values()].filter((v) => v.bucket === BUCKET.running);
 check(
-  'running 行确实都是 started',
-  runningRows.every((r) => r.status === 'started'),
+  'running 行确实都是 started（或其隐藏侧边对话确实在运行）',
+  runningRows.every((r) => r.status === 'started' || runningSideOrigins.has(r.id)),
   runningRows.slice(0, 3).map((r) => r.id).join(',')
 );
+const badMappedOrigins = [...runningSideOrigins].filter((id) => {
+  const origin = db._map.get(id);
+  return !origin || (origin.bucket !== BUCKET.running && !isLiveError(origin));
+});
+check(
+  '运行侧边对话映射的 origin 必须 running（自身 LIVE error 除外）',
+  badMappedOrigins.length === 0,
+  `mapped=${runningSideOrigins.size} bad=${badMappedOrigins.join(',')}`
+);
+const activeMeta = db.activeRunningMetadata();
+check('active 记录 id 不重复',
+  new Set(activeMeta.map((r) => r.id)).size === activeMeta.length,
+  `${activeMeta.length} 条`);
 
 // live refetch must be stable
 const before = db._map.size;

@@ -163,6 +163,24 @@ export const SESSIONS_SQL = `
        WHERE s.archived = 0
     `;
 
+/**
+ * Hidden side chats are branch sessions that the sidebar never draws. The ORIGIN
+ * visible session is what the user sees, so this narrow query reads only the
+ * columns needed to resolve a hidden side chat back to its origin. It stays out
+ * of SESSIONS_SQL so the big extra_data_json column is not dragged into every
+ * row of the main read.
+ */
+export const SIDE_CHAT_SQL = `
+      SELECT session_id     AS id,
+             extra_data_json AS extra,
+             visibility      AS visibility,
+             archived        AS archived
+        FROM local_runtime_sessions
+       WHERE archived = 0
+         AND visibility != 'visible'
+         AND extra_data_json LIKE '%sideChatOrigin%'
+    `;
+
 export class StatusDb {
   constructor(dbPath = DEFAULT_DB, { includeAborted = false } = {}) {
     this.path = dbPath;
@@ -173,6 +191,7 @@ export class StatusDb {
     // readOnly: true -> opens with SQLITE_OPEN_READONLY, safe while the app runs.
     this.db = new DatabaseSync(dbPath, { readOnly: true });
     this._stmtSessions = this.db.prepare(SESSIONS_SQL);
+    this._stmtSideChat = this.db.prepare(SIDE_CHAT_SQL);
     // ---- waiting overlay: two indexed, owner-scoped lookups -------------
     // refresh() runs every 2.5s against the user's LIVE database, so both
     // statements must be narrow. Measured on the real file: together they cost
@@ -244,6 +263,8 @@ export class StatusDb {
     this._metadata = [];
     /** Active-running records of the last SUCCESSFUL refresh. See activeRunningMetadata(). */
     this._activeRunning = [];
+    /** side chat id -> visible origin id for the last SUCCESSFUL refresh. */
+    this._sideChatOrigins = new Map();
     this.runningSubagents = 0;
     /** id -> { subagent, bash } for every session that owns live work. */
     this.waitingDetail = new Map();
@@ -406,9 +427,71 @@ export class StatusDb {
           next.has(parentSessionId) && next.get(id).status === 'started') runningTasks.add(id);
     }
 
+    // Hidden side chats are mapped to their visible origin; the hidden row's
+    // own bucket is left untouched. Bad JSON, missing fields, self references
+    // and missing/hidden origins are ignored silently.
+    const metaById = new Map(metadata.map((m) => [m.id, m]));
+    const sideChats = new Map();
+    for (const row of this._stmtSideChat.all()) {
+      if (!row || typeof row.id !== 'string' || !next.has(row.id)) continue;
+      if (row.visibility === 'visible') continue;
+      if (row.archived != null && row.archived !== 0) continue;
+      let extra;
+      try { extra = JSON.parse(row.extra); } catch { continue; }
+      const originId = extra && extra.sideChatOrigin && extra.sideChatOrigin.mainSessionId;
+      if (typeof originId !== 'string' || !originId || originId === row.id) continue;
+      if (!next.has(originId)) continue;
+      const originMeta = metaById.get(originId);
+      if (!originMeta || originMeta.visibility !== 'visible') continue;
+      sideChats.set(row.id, originId);
+    }
+
+    // Running side chat -> origin running, unless the origin has its own LIVE
+    // error, which outranks running in the bucket precedence. Such origins are
+    // recorded so no derived active record is published for a row that stays
+    // in the error bucket.
+    const liveErrorOrigins = new Set();
+    for (const [sideId, originId] of sideChats) {
+      const side = next.get(sideId);
+      if (!side || side.bucket !== BUCKET.running) continue;
+      const origin = next.get(originId);
+      if (!origin) continue;
+      if (origin.bucket === BUCKET.error && ERROR.has(origin.status)) {
+        liveErrorOrigins.add(originId);
+        continue;
+      }
+      origin.bucket = BUCKET.running;
+    }
+
     const detail = this.collectWaiting();
-    this.waitingDetail = detail;
     StatusDb.applyWaitingOverlay(next, detail);
+
+    // Waiting side chat -> origin waiting through the same overlay guards, so
+    // an origin already running / paused / live-error is never repainted. The
+    // merged map is published only at the commit point below.
+    const originWait = new Map();
+    for (const [sideId, originId] of sideChats) {
+      const side = next.get(sideId);
+      if (!side || side.bucket !== BUCKET.waiting || !StatusDb.isWaiting(side.waiting)) continue;
+      let agg = originWait.get(originId);
+      if (!agg) { agg = { subagent: 0, bash: 0 }; originWait.set(originId, agg); }
+      agg.subagent += side.waiting.subagent || 0;
+      agg.bash += side.waiting.bash || 0;
+    }
+    let waitingDetail = detail;
+    if (originWait.size) {
+      waitingDetail = new Map(detail);
+      const originDetail = new Map();
+      for (const [originId, d] of originWait) {
+        const own = waitingDetail.get(originId);
+        const merged = own
+          ? { subagent: (own.subagent || 0) + d.subagent, bash: (own.bash || 0) + d.bash }
+          : d;
+        waitingDetail.set(originId, merged);
+        originDetail.set(originId, merged);
+      }
+      StatusDb.applyWaitingOverlay(next, originDetail);
+    }
 
     // Active-running records for the started sessions, built from the
     // count-bearing query above. No field is ever back-filled from
@@ -441,12 +524,67 @@ export class StatusDb {
       if (rec.sortable && seqCount.get(rec.activeRunningSequence) > 1) rec.sortable = false;
     }
 
+    // Derive one active-running record for each origin whose hidden side chat
+    // is sortable. The hidden record stays in the array; duplicate ids are
+    // avoided by merging with the origin's own record when it has one.
+    const originDerived = new Map();
+    for (const rec of active) {
+      if (!rec.sortable) continue;
+      const originId = sideChats.get(rec.id);
+      if (!originId || liveErrorOrigins.has(originId)) continue;
+      const since = rec.activeRunningSinceMs;
+      if (typeof since !== 'number' || !Number.isFinite(since) || since < 0) continue;
+      const prev = originDerived.get(originId);
+      if (!prev || since > prev.activeRunningSinceMs ||
+          (since === prev.activeRunningSinceMs &&
+           (rec.activeRunningSequence ?? -Infinity) > (prev.activeRunningSequence ?? -Infinity))) {
+        originDerived.set(originId, {
+          id: originId,
+          activeRunningSequence: rec.activeRunningSequence,
+          activeRunningSinceMs: since,
+          sortable: true,
+        });
+      }
+    }
+    let finalActive = active;
+    if (originDerived.size) {
+      finalActive = [];
+      const mergedOrigins = new Set();
+      for (const rec of active) {
+        const derived = originDerived.get(rec.id);
+        if (!derived) { finalActive.push(rec); continue; }
+        mergedOrigins.add(rec.id);
+        // Only compare records that are themselves sortable; a non-sortable
+        // origin record's fields (collided seq, ambiguous view/ingress) must
+        // never be promoted to sortable by the merge.
+        const recOk = rec.sortable === true &&
+          typeof rec.activeRunningSinceMs === 'number' &&
+          Number.isFinite(rec.activeRunningSinceMs) && rec.activeRunningSinceMs >= 0;
+        const recSeq = rec.activeRunningSequence ?? -Infinity;
+        const derivedSeq = derived.activeRunningSequence ?? -Infinity;
+        const pick = recOk && (rec.activeRunningSinceMs > derived.activeRunningSinceMs ||
+          (rec.activeRunningSinceMs === derived.activeRunningSinceMs && recSeq > derivedSeq))
+          ? rec : derived;
+        finalActive.push({
+          id: rec.id,
+          activeRunningSequence: pick.activeRunningSequence,
+          activeRunningSinceMs: pick.activeRunningSinceMs,
+          sortable: pick.sortable === true,
+        });
+      }
+      for (const [id, rec] of originDerived) {
+        if (!mergedOrigins.has(id)) finalActive.push(rec);
+      }
+    }
+
     // One commit point: the map, the metadata and the active-running records
     // move together, so a failed read can never leave one of them a
     // generation ahead of the others.
     this._map = next;
     this._metadata = metadata;
-    this._activeRunning = active;
+    this._activeRunning = finalActive;
+    this._sideChatOrigins = new Map(sideChats);
+    this.waitingDetail = waitingDetail;
     this.runningSubagents = runningTasks.size;
     return this._map;
   }
