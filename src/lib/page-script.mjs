@@ -1666,8 +1666,19 @@ function __mmxStatusMain(cfg) {
   var sideChatMenuState = null;
   var sideChatMenuObserver = null;
   var sideChatMenuRetry = 0;
+  var sideChatMenuPopup = null;
+  var sideChatMenuHide = 0;
+  var sideChatMenuCleanup = null;
+  var sideChatMenuCloseCleanup = null;
+  var sideChatMenuRetryLeft = 0;
+  var sideChatMenuPointerDown = null;
+  var sideChatMenuPointerUpTimer = 0;
   var SIDECHAT_MENU_ATTR = 'data-mmx-sidechat-copy-menu';
   var SIDECHAT_MENU_SELECTOR = '.sidechat-context-menu[role="menu"], .sidechat-context-menu [role="menu"]';
+  var SIDECHAT_MENU_POPUP_ATTR = 'data-mmx-sidechat-copy-popup';
+  var SIDECHAT_MENU_POPUP_SELECTOR = '[' + SIDECHAT_MENU_POPUP_ATTR + '="1"]';
+  var SIDECHAT_MENU_RETRY_MS = 25;
+  var SIDECHAT_MENU_RETRY_LIMIT = 24;
 
   function setSideChatSessionIds(ids) {
     sideChatIds.clear();
@@ -1726,52 +1737,235 @@ function __mmxStatusMain(cfg) {
     return null;
   }
 
+  function clearSideChatMenuHide() {
+    if (sideChatMenuHide) { window.clearTimeout(sideChatMenuHide); sideChatMenuHide = 0; }
+  }
+
+  function clearSideChatMenuRetry() {
+    if (sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
+    sideChatMenuRetryLeft = 0;
+  }
+
+  function clearSideChatMenuPointerDown() {
+    if (sideChatMenuPointerUpTimer) { window.clearTimeout(sideChatMenuPointerUpTimer); sideChatMenuPointerUpTimer = 0; }
+    sideChatMenuPointerDown = null;
+  }
+
+  // Host closes its native menu on pointerdown; keep our portal popup until click.
+  function sideChatMenuKeepForPointerDown() {
+    return !!(sideChatMenuPointerDown && sideChatMenuPointerDown === sideChatMenuPopup && sideChatMenuPopup.isConnected);
+  }
+
+  function removeSideChatPortals() {
+    if (sideChatMenuPopup) {
+      try { sideChatMenuPopup.remove(); } catch (e) {}
+      sideChatMenuPopup = null;
+    }
+    var popups = document.querySelectorAll(SIDECHAT_MENU_POPUP_SELECTOR);
+    for (var i = 0; i < popups.length; i++) {
+      try { popups[i].remove(); } catch (e) {}
+    }
+  }
+
   function removeSideChatMenuItems() {
     var items = document.querySelectorAll('[' + SIDECHAT_MENU_ATTR + ']');
     for (var i = 0; i < items.length; i++) items[i].remove();
+    clearSideChatMenuPointerDown();
+    clearSideChatMenuHide();
+    if (sideChatMenuCleanup) {
+      try { sideChatMenuCleanup(); } catch (e) {}
+      sideChatMenuCleanup = null;
+    }
+    removeSideChatPortals();
+  }
+
+  function registerSideChatMenuCloseListeners() {
+    if (sideChatMenuCloseCleanup) return;
+    var onDocMouseDown = function (ev) {
+      if (!sideChatMenuState) return;
+      var target = ev && ev.target;
+      if (sideChatMenuPopup && target && sideChatMenuPopup.contains(target)) return;
+      var openMenu = sideChatMenuState.menu;
+      if (openMenu && target && openMenu.contains && openMenu.contains(target)) return;
+      stopSideChatMenu();
+    };
+    var onDocKeyDown = function (ev) {
+      if (ev && ev.key === 'Escape') stopSideChatMenu();
+    };
+    var onDocPointerUp = function (ev) {
+      if (!sideChatMenuPointerDown) return;
+      var owner = sideChatMenuPointerDown;
+      var target = ev && ev.target;
+      if (owner === sideChatMenuPopup && target && owner.contains && owner.contains(target)) {
+        // Click (if any) fires in this same task; the 0ms fallback covers missing click.
+        if (sideChatMenuPointerUpTimer) window.clearTimeout(sideChatMenuPointerUpTimer);
+        sideChatMenuPointerUpTimer = window.setTimeout(function () {
+          sideChatMenuPointerUpTimer = 0;
+          if (sideChatMenuPointerDown === owner) stopSideChatMenu();
+        }, 0);
+        return;
+      }
+      stopSideChatMenu();
+    };
+    var onDocPointerCancel = function () {
+      if (sideChatMenuPointerDown) stopSideChatMenu();
+    };
+    document.addEventListener('mousedown', onDocMouseDown, true);
+    document.addEventListener('keydown', onDocKeyDown, true);
+    document.addEventListener('pointerup', onDocPointerUp, true);
+    document.addEventListener('pointercancel', onDocPointerCancel, true);
+    sideChatMenuCloseCleanup = function () {
+      document.removeEventListener('mousedown', onDocMouseDown, true);
+      document.removeEventListener('keydown', onDocKeyDown, true);
+      document.removeEventListener('pointerup', onDocPointerUp, true);
+      document.removeEventListener('pointercancel', onDocPointerCancel, true);
+    };
+  }
+
+  function clearSideChatMenuCloseListeners() {
+    if (sideChatMenuCloseCleanup) {
+      try { sideChatMenuCloseCleanup(); } catch (e) {}
+      sideChatMenuCloseCleanup = null;
+    }
+  }
+
+  function stopSideChatMenu() {
+    sideChatMenuState = null;
+    clearSideChatMenuRetry();
+    removeSideChatMenuItems();
+    clearSideChatMenuCloseListeners();
+  }
+
+  function scheduleSideChatMenuRetry() {
+    if (sideChatMenuRetry) return;
+    clearSideChatMenuRetry();
+    sideChatMenuRetryLeft = SIDECHAT_MENU_RETRY_LIMIT;
+    var tick = function () {
+      sideChatMenuRetry = 0;
+      if (disposed || !sideChatMenuState) return;
+      if (sideChatMenuRetryLeft <= 0) { if (!sideChatMenuKeepForPointerDown()) stopSideChatMenu(); return; }
+      sideChatMenuRetryLeft -= 1;
+      injectSideChatMenu(true);
+      if (!sideChatMenuState) return;
+      var currentMenu = sideChatMenuState.menu;
+      if (currentMenu && currentMenu.querySelector('[' + SIDECHAT_MENU_ATTR + ']') &&
+          sideChatMenuPopup && sideChatMenuPopup.isConnected) return;
+      if (sideChatMenuRetryLeft <= 0) { if (!sideChatMenuKeepForPointerDown()) stopSideChatMenu(); return; }
+      sideChatMenuRetry = window.setTimeout(tick, SIDECHAT_MENU_RETRY_MS);
+    };
+    sideChatMenuRetry = window.setTimeout(tick, SIDECHAT_MENU_RETRY_MS);
   }
 
   function sideChatMenuVisible(menu) {
     for (var node = menu; node && node.nodeType === 1; node = node.parentElement) {
+      var style = node.style;
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none')) return false;
       if (node.hasAttribute && (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true')) return false;
       var cls = node.getAttribute && node.getAttribute('class');
       if (cls && /(^|\s)ant-dropdown-hidden(\s|$)/.test(cls)) return false;
-      if (node.style && (node.style.display === 'none' || node.style.visibility === 'hidden')) return false;
+      // Closed host menus stay mounted with leave classes; enter animations (zero size) must pass.
+      if (cls && /(^|\s)(?:ant-[\w-]+-)?leave(?:-start|-active)?(\s|$)/.test(cls)) return false;
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        try {
+          var cs = window.getComputedStyle(node);
+          if (cs && cs.pointerEvents === 'none') return false;
+        } catch (e) {}
+      }
     }
-    if (typeof menu.checkVisibility === 'function' && !menu.checkVisibility({ visibilityProperty: true })) return false;
-    if (typeof menu.getClientRects === 'function' && !menu.getClientRects().length) return false;
     return true;
   }
 
-  function injectSideChatMenu(allowExisting) {
+  function sideChatTabHostInfo(tab) {
+    // Each SideChat tab sits under an rc-trigger whose ref binds nativeElement (tab)
+    // to popupElement (portal menu). That is the durable tab->menu link; portal DOM
+    // is outside the tab subtree and closed menus stay mounted.
+    for (var start = tab, depth = 0; start && start.nodeType === 1 && depth < 4; start = start.parentElement, depth++) {
+      for (var fiber = fiberOf(start), up = 0; fiber && up < 48; fiber = fiber.return, up++) {
+        var ref = fiber.ref && fiber.ref.current;
+        if (!ref || !ref.nativeElement || !('popupElement' in ref)) continue;
+        if (ref.nativeElement.contains && !ref.nativeElement.contains(tab)) continue;
+        var props = fiber.memoizedProps || {};
+        var popup = ref.popupElement;
+        var marker = typeof props.popupClassName === 'string' ? props.popupClassName : '';
+        if (popup && popup.getAttribute) marker += ' ' + (popup.getAttribute('class') || '');
+        var menu = null;
+        if (popup && popup.nodeType === 1) {
+          if (popup.matches && popup.matches(SIDECHAT_MENU_SELECTOR)) menu = popup;
+          else if (popup.querySelector) menu = popup.querySelector(SIDECHAT_MENU_SELECTOR);
+        }
+        // A trigger counts only when its marker or a selector-matched menu proves it
+        // is the SideChat context menu; tooltip triggers must not block the tab lookup.
+        if (marker.indexOf('sidechat-context-menu') < 0 && !menu) continue;
+        // Real host wraps one tab per trigger. Shared ancestor triggers (multiple tabs)
+        // stay unlinked so bounded retry can recover; never inject across tabs.
+        var hostedTabs = ref.nativeElement.querySelectorAll
+          ? ref.nativeElement.querySelectorAll('[data-testid^="sidechat-tab-"][role="tab"]')
+          : [];
+        if (hostedTabs.length !== 1 || hostedTabs[0] !== tab) {
+          return { hasTrigger: false, linked: false, menu: null };
+        }
+        return { hasTrigger: true, linked: true, menu: menu };
+      }
+    }
+    return { hasTrigger: false, linked: false, menu: null };
+  }
+
+  function injectSideChatMenu(fromRetry) {
     if (disposed || !sideChatMenuState) return;
     var state = sideChatMenuState;
     if (!state.tab || !state.tab.isConnected || !sideChatIds.has(state.sessionId)) {
-      sideChatMenuState = null;
-      if (sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
-      removeSideChatMenuItems();
+      stopSideChatMenu();
       return;
     }
+    var menus = document.querySelectorAll(SIDECHAT_MENU_SELECTOR);
+    var link = sideChatTabHostInfo(state.tab);
     var menu = state.menu;
-    if (!menu) {
-      var menus = document.querySelectorAll(SIDECHAT_MENU_SELECTOR);
-      // Capture skips existing menus; retry may bind one because the host reuses its portal node.
-      for (var pass = 0; pass < (allowExisting ? 2 : 1) && !menu; pass++) {
-        for (var i = menus.length - 1; i >= 0; i--) {
-          if (state.existingMenus && state.existingMenus.has(menus[i]) && (pass === 0 || !allowExisting)) continue;
-          if (sideChatMenuVisible(menus[i]) && menus[i].querySelector('[role="menuitem"]')) { menu = menus[i]; break; }
-        }
+    if (menu && (!link.linked || menu !== link.menu)) {
+      if (sideChatMenuKeepForPointerDown()) return;
+      // Tab trigger now points at another host (or none): old node must never keep receiving items.
+      var staleItems = menu.querySelectorAll('[' + SIDECHAT_MENU_ATTR + ']');
+      for (var s = 0; s < staleItems.length; s++) staleItems[s].remove();
+      removeSideChatMenuItems();
+      state.menu = null;
+      menu = null;
+    }
+    if (menu) {
+      var current = false;
+      for (var k = 0; k < menus.length; k++) {
+        if (menus[k] === menu) { current = true; break; }
       }
-      if (!menu) return;
+      if (!current || !menu.isConnected || !sideChatMenuVisible(menu) || !menu.querySelector('[role="menuitem"]')) {
+        if (sideChatMenuKeepForPointerDown()) return;
+        // Old node identity is gone. Drop owned DOM/listeners (including a detached
+        // old menu), keep tab/session so retry can bind a replacement menu.
+        var oldItems = menu.querySelectorAll('[' + SIDECHAT_MENU_ATTR + ']');
+        for (var j = 0; j < oldItems.length; j++) oldItems[j].remove();
+        removeSideChatMenuItems();
+        state.menu = null;
+        menu = null;
+        if (!fromRetry && !sideChatMenuRetry && sideChatMenuRetryLeft === 0) scheduleSideChatMenuRetry();
+      }
+    }
+    if (!menu) {
+      // Fail closed: inject only into the menu proven bound to this tab's trigger.
+      // A missing link or unmounted menu waits for bounded retry; never guess globally.
+      menu = link.linked ? link.menu : null;
+      if (menu && (!menu.isConnected || !sideChatMenuVisible(menu) || !menu.querySelector('[role="menuitem"]'))) menu = null;
+      if (!menu) {
+        if (!fromRetry && !sideChatMenuRetry && sideChatMenuRetryLeft === 0) scheduleSideChatMenuRetry();
+        return;
+      }
       state.menu = menu;
     }
-    if (!menu.isConnected || !sideChatMenuVisible(menu) || !menu.querySelector('[role="menuitem"]')) {
-      sideChatMenuState = null;
-      if (sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
+    var injected = menu.querySelector('[' + SIDECHAT_MENU_ATTR + ']');
+    if (injected) {
+      clearSideChatMenuRetry();
+      if (sideChatMenuPopup && sideChatMenuPopup.isConnected && sideChatMenuCleanup) return;
       removeSideChatMenuItems();
-      return;
     }
     if (menu.querySelector('[' + SIDECHAT_MENU_ATTR + ']')) return;
+    if (sideChatMenuKeepForPointerDown()) return;
+    removeSideChatMenuItems();
     var hostItem = menu.querySelector('[role="menuitem"]');
     if (hostItem) {
       var hostInner = hostItem.querySelector('.matrix-menu-item');
@@ -1779,25 +1973,166 @@ function __mmxStatusMain(cfg) {
       var li = document.createElement('li');
       li.setAttribute('role', 'menuitem');
       li.setAttribute('tabindex', '0');
+      li.setAttribute('aria-haspopup', 'true');
       li.setAttribute('data-mavis-menu-item-key', 'mmx-copy-sidechat-session-id');
       li.setAttribute(SIDECHAT_MENU_ATTR, '1');
-      li.className = hostItem.className || 'ant-dropdown-menu-item';
+      li.className = 'ant-dropdown-menu-submenu ant-dropdown-menu-submenu-vertical' + (hostItem.className ? ' ' + hostItem.className : '');
+      var subTitle = document.createElement('div');
+      subTitle.className = 'ant-dropdown-menu-submenu-title';
+      subTitle.style.display = 'flex';
+      subTitle.style.alignItems = 'center';
+      subTitle.style.justifyContent = 'space-between';
+      subTitle.style.width = '100%';
+      subTitle.style.boxSizing = 'border-box';
       var title = document.createElement('span');
       title.className = hostItem.firstElementChild ? hostItem.firstElementChild.className : 'ant-dropdown-menu-title-content';
+      title.style.flex = '1 1 auto';
+      title.style.minWidth = '0';
       var inner = document.createElement('div');
       inner.className = hostInner && hostInner.className ? hostInner.className : 'matrix-menu-item px-2 py-1 flex items-center';
       var label = document.createElement('div');
       label.className = hostText && hostText.className ? hostText.className : 'desktop-text-ui-body flex min-w-0 flex-1 items-center';
-      label.textContent = '复制会话 ID';
-      var shortcut = document.createElement('span');
-      shortcut.textContent = 'Ctrl+Alt+C';
-      shortcut.style.marginLeft = 'auto';
-      shortcut.style.opacity = '0.55';
+      label.textContent = '复制';
       inner.appendChild(label);
       title.appendChild(inner);
-      li.appendChild(title);
-      li.appendChild(shortcut);
-      li.addEventListener('click', function (ev) {
+      var arrow = document.createElement('span');
+      arrow.className = 'ant-dropdown-menu-submenu-arrow';
+      arrow.style.flex = '0 0 auto';
+      arrow.style.marginLeft = '8px';
+      arrow.setAttribute('aria-hidden', 'true');
+      arrow.textContent = '›';
+      subTitle.appendChild(title);
+      subTitle.appendChild(arrow);
+      li.appendChild(subTitle);
+      var popup = document.createElement('div');
+      popup.className = 'ant-dropdown mavis-dropdown-root-sub-menu mavis-sidebar-copy-popup';
+      popup.setAttribute(SIDECHAT_MENU_POPUP_ATTR, '1');
+      popup.style.position = 'fixed';
+      popup.style.left = '0px';
+      popup.style.top = '0px';
+      popup.style.zIndex = '1000';
+      popup.style.display = 'none';
+      popup.style.backgroundColor = '#fff';
+      popup.style.borderRadius = '12px';
+      popup.style.boxShadow = 'rgba(10, 10, 10, 0.09) 0px 0px 0px 0.5px inset, rgba(10, 10, 10, 0.09) 0px 0px 20px 0px';
+      popup.style.overflow = 'hidden';
+      li.setAttribute('aria-expanded', 'false');
+      var subUl = document.createElement('ul');
+      subUl.setAttribute('role', 'menu');
+      subUl.className = 'ant-dropdown-menu ant-dropdown-menu-sub ant-dropdown-menu-vertical';
+      subUl.style.backgroundColor = '#fff';
+      var copyItem = document.createElement('li');
+      copyItem.setAttribute('role', 'menuitem');
+      copyItem.setAttribute('tabindex', '0');
+      copyItem.className = hostItem.className || 'ant-dropdown-menu-item';
+      var copyTitle = document.createElement('span');
+      copyTitle.className = title.className;
+      var copyInner = document.createElement('div');
+      copyInner.className = inner.className;
+      var copyLabel = document.createElement('div');
+      copyLabel.className = label.className;
+      copyLabel.textContent = '复制会话 ID';
+      copyInner.appendChild(copyLabel);
+      copyTitle.appendChild(copyInner);
+      copyItem.appendChild(copyTitle);
+      var pointer = null;
+      var pointerWasInside = false;
+      var pointInRect = function (rect, x, y) {
+        return !!rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+      };
+      var pointerInSpan = function () {
+        if (!pointer) return false;
+        var popupRect = popup.getBoundingClientRect ? popup.getBoundingClientRect() : null;
+        var liRect = li.getBoundingClientRect ? li.getBoundingClientRect() : null;
+        return pointInRect(popupRect, pointer.x, pointer.y) || pointInRect(liRect, pointer.x, pointer.y);
+      };
+      var hideSub = function () {
+        clearSideChatMenuHide();
+        pointer = null;
+        pointerWasInside = false;
+        popup.style.display = 'none';
+        li.setAttribute('aria-expanded', 'false');
+      };
+      var positionSub = function () {
+        var rect = li.getBoundingClientRect ? li.getBoundingClientRect() : { left: 0, top: 0, right: 0 };
+        var popupRect = popup.getBoundingClientRect ? popup.getBoundingClientRect() : null;
+        var width = popupRect ? popupRect.width : 0;
+        var height = popupRect ? popupRect.height : 0;
+        var viewWidth = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+        var viewHeight = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+        var left = rect.right + 2;
+        var top = rect.top;
+        if (viewWidth && left + width > viewWidth) left = Math.max(0, rect.left - width - 2);
+        if (viewHeight && height && top + height > viewHeight) top = Math.max(0, viewHeight - height);
+        popup.style.left = Math.max(0, left) + 'px';
+        popup.style.top = Math.max(0, top) + 'px';
+      };
+      var showSub = function () {
+        clearSideChatMenuHide();
+        popup.style.display = 'block';
+        li.setAttribute('aria-expanded', 'true');
+        positionSub();
+      };
+      var scheduleHide = function () {
+        clearSideChatMenuHide();
+        if (pointerInSpan()) return;
+        var owner = popup;
+        sideChatMenuHide = window.setTimeout(function () {
+          sideChatMenuHide = 0;
+          if (sideChatMenuPopup !== owner) return;
+          // Pointer already in popup/trigger wins over a stale leave timer.
+          // Do not re-arm: pointermove leaving both sides arms a fresh timer.
+          if (pointerInSpan()) return;
+          hideSub();
+        }, 160);
+      };
+      var onPointerMove = function (ev) {
+        if (!ev || typeof ev.clientX !== 'number' || typeof ev.clientY !== 'number') return;
+        pointer = { x: ev.clientX, y: ev.clientY };
+        if (sideChatMenuPopup !== popup || popup.style.display !== 'block') return;
+        if (pointerInSpan()) {
+          pointerWasInside = true;
+          clearSideChatMenuHide();
+        } else if (pointerWasInside) {
+          pointerWasInside = false;
+          scheduleHide();
+        }
+      };
+      var onFocusOut = function (ev) {
+        var next = ev && ev.relatedTarget;
+        if (next && (li.contains(next) || popup.contains(next))) return;
+        scheduleHide();
+      };
+      li.addEventListener('mouseenter', showSub);
+      li.addEventListener('mouseleave', scheduleHide);
+      li.addEventListener('focusin', showSub);
+      li.addEventListener('focusout', onFocusOut);
+      popup.addEventListener('mouseenter', showSub);
+      popup.addEventListener('mouseleave', scheduleHide);
+      popup.addEventListener('focusin', showSub);
+      popup.addEventListener('focusout', onFocusOut);
+      var onPopupPointerDown = function (ev) {
+        if (!ev || ev.isTrusted !== true || sideChatMenuPopup !== popup) return;
+        var target = ev.target;
+        if (!target || !popup.contains(target)) return;
+        clearSideChatMenuPointerDown();
+        sideChatMenuPointerDown = popup;
+      };
+      popup.addEventListener('pointerdown', onPopupPointerDown, true);
+      document.addEventListener('pointermove', onPointerMove, true);
+      sideChatMenuCleanup = function () {
+        popup.removeEventListener('pointerdown', onPopupPointerDown, true);
+        document.removeEventListener('pointermove', onPointerMove, true);
+        li.removeEventListener('mouseenter', showSub);
+        li.removeEventListener('mouseleave', scheduleHide);
+        li.removeEventListener('focusin', showSub);
+        li.removeEventListener('focusout', onFocusOut);
+        popup.removeEventListener('mouseenter', showSub);
+        popup.removeEventListener('mouseleave', scheduleHide);
+        popup.removeEventListener('focusin', showSub);
+        popup.removeEventListener('focusout', onFocusOut);
+      };
+      copyItem.addEventListener('click', function (ev) {
         if (!ev || ev.isTrusted !== true) return;
         try {
           if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -1805,35 +2140,32 @@ function __mmxStatusMain(cfg) {
             if (pending && typeof pending.catch === 'function') pending.catch(function () {});
           }
         } catch (e) {}
+        stopSideChatMenu();
       });
+      subUl.appendChild(copyItem);
+      popup.appendChild(subUl);
+      var portalRoot = document.body || document.documentElement;
+      if (portalRoot) portalRoot.appendChild(popup);
+      sideChatMenuPopup = popup;
       menu.appendChild(li);
+      clearSideChatMenuRetry();
     }
   }
 
   function onSideChatContextMenu(ev) {
-    if (sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
-    removeSideChatMenuItems();
-    sideChatMenuState = null;
+    stopSideChatMenu();
     if (disposed || !ev || ev.isTrusted !== true) return;
     var target = ev.target;
     var tab = target && target.closest ? target.closest('[data-testid^="sidechat-tab-"][role="tab"]') : null;
     if (!tab) return;
     var sessionId = sideChatSessionId(tab);
     if (!sessionId) return;
-    var existingMenus = new Set();
-    var priorMenus = document.querySelectorAll(SIDECHAT_MENU_SELECTOR);
-    for (var i = 0; i < priorMenus.length; i++) existingMenus.add(priorMenus[i]);
-    sideChatMenuState = { tab: tab, sessionId: sessionId, existingMenus: existingMenus };
+    sideChatMenuState = { tab: tab, sessionId: sessionId };
+    registerSideChatMenuCloseListeners();
+    // Host may mount or animate its portal menu after the contextmenu handler returns.
+    // Bounded short retries keep the state until the menu is visible or the deadline expires.
+    scheduleSideChatMenuRetry();
     injectSideChatMenu();
-    // Host may mount its portal menu after the contextmenu handler returns.
-    sideChatMenuRetry = window.setTimeout(function () {
-      sideChatMenuRetry = 0;
-      injectSideChatMenu(true);
-      if (sideChatMenuState && !sideChatMenuState.menu) {
-        sideChatMenuState = null;
-        removeSideChatMenuItems();
-      }
-    }, 80);
   }
 
   function apply() {
@@ -2113,8 +2445,17 @@ function __mmxStatusMain(cfg) {
     characterData: false,
   });
 
-  sideChatMenuObserver = new MutationObserver(function () { injectSideChatMenu(); });
-  sideChatMenuObserver.observe(mount, { childList: true, subtree: true });
+  sideChatMenuObserver = new MutationObserver(function () {
+    if (!sideChatMenuState) return;
+    // Host redraw may replace the menu or its injected item; cleanup + retry keeps state bounded.
+    injectSideChatMenu();
+  });
+  sideChatMenuObserver.observe(mount, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
+  });
 
   // Subscribe to the host event bus BEFORE the first apply() below, so the
   // very first paint already sees the cloud sessions that are running. A
@@ -7134,6 +7475,7 @@ function __mmxStatusMain(cfg) {
       if (typeof sideChatMenuRetry !== 'undefined' && sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
       if (typeof sideChatMenuState !== 'undefined') sideChatMenuState = null;
       if (typeof removeSideChatMenuItems === 'function') removeSideChatMenuItems();
+      if (typeof clearSideChatMenuCloseListeners === 'function') clearSideChatMenuCloseListeners();
       for (var tt = 0; tt < topmostTimers.length; tt++) window.clearTimeout(topmostTimers[tt]);
       // Straight after the timer loop, and for the same reason as in
       // onContextMenu: a MutationObserver attached to the document outlives
