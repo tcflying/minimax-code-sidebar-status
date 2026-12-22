@@ -642,6 +642,11 @@ export class StatusDb {
     return src.map((r) => ({ ...r }));
   }
 
+  /** Hidden SideChat session IDs from the last successful refresh. */
+  sideChatSessionIds() {
+    return Array.from(this._sideChatOrigins.keys());
+  }
+
   /** Serialisable snapshot handed to the page. */
   snapshot() {
     const out = {};

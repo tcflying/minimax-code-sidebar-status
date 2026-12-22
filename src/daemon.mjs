@@ -653,6 +653,7 @@ export function createRefreshLoop({
               newMainSessions: newMain,
               runningSubagents: db.runningSubagents,
               activeRunningMetadata: activeMeta.length ? activeMeta : undefined,
+              sideChatSessionIds: typeof db.sideChatSessionIds === 'function' ? db.sideChatSessionIds() : undefined,
             })
           );
           if (!boot || boot.ok === true) {
@@ -826,11 +827,13 @@ export function createRefreshLoop({
     let expression;
     try {
       const activeMeta = typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [];
+      const sideChatSessionIds = typeof db.sideChatSessionIds === 'function' ? db.sideChatSessionIds() : undefined;
       expression = buildRefreshExpression(
         db.snapshot(),
         newMain ? newMain : undefined,
         activeMeta.length ? activeMeta : undefined,
-        db.runningSubagents
+        db.runningSubagents,
+        sideChatSessionIds
       );
     } catch (e) {
       // Synchronous failure (snapshot() threw): same channel.
@@ -992,6 +995,7 @@ async function main() {
       newMainSessions: newMain,
       runningSubagents: db.runningSubagents,
       activeRunningMetadata: typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [],
+      sideChatSessionIds: typeof db.sideChatSessionIds === 'function' ? db.sideChatSessionIds() : undefined,
     })
   );
   log('注入结果:', JSON.stringify(boot));

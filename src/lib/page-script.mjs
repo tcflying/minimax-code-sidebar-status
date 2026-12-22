@@ -1662,6 +1662,180 @@ function __mmxStatusMain(cfg) {
     superAnchor = superPanel = superPending = null;
   }
 
+  var sideChatIds = new Set();
+  var sideChatMenuState = null;
+  var sideChatMenuObserver = null;
+  var sideChatMenuRetry = 0;
+  var SIDECHAT_MENU_ATTR = 'data-mmx-sidechat-copy-menu';
+  var SIDECHAT_MENU_SELECTOR = '.sidechat-context-menu[role="menu"], .sidechat-context-menu [role="menu"]';
+
+  function setSideChatSessionIds(ids) {
+    sideChatIds.clear();
+    if (!Array.isArray(ids)) return;
+    for (var i = 0; i < ids.length; i++) {
+      if (typeof ids[i] === 'string' && /^session_[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ids[i])) sideChatIds.add(ids[i]);
+    }
+  }
+
+  function sideChatSessionId(tab) {
+    if (!tab || !tab.getAttribute) return null;
+    var testId = tab.getAttribute('data-testid') || '';
+    var activityId = testId.indexOf('sidechat-tab-') === 0 ? testId.slice(13) : '';
+    if (!activityId) return null;
+
+    // Fiber is tab-bound. Search tab and its ancestors before any DOM fallback.
+    var seenFibers = new WeakSet();
+    function propsSessionId(fiber) {
+      var chat = fiber && fiber.memoizedProps && fiber.memoizedProps.chat;
+      if (!chat || chat.clientKey !== activityId) return null;
+      return typeof chat.serverId === 'string' && sideChatIds.has(chat.serverId) ? chat.serverId : null;
+    }
+    function stateSessionId(fiber) {
+      for (var state = fiber && fiber.memoizedState, hops = 0; state && hops < 40; state = state.next, hops++) {
+        var pair = state.current;
+        if (!pair) continue;
+        var pairLength = Array.isArray(pair) ? pair.length : 2;
+        for (var i = 0; i + 1 < pairLength; i++) {
+          if (pair[i] === activityId && typeof pair[i + 1] === 'string' && sideChatIds.has(pair[i + 1])) return pair[i + 1];
+        }
+      }
+      return null;
+    }
+    for (var node = tab, ancestors = 0; node && ancestors < 8; node = node.parentElement, ancestors++) {
+      for (var f = fiberOf(node), hops = 0; f && hops < 40; f = f.return, hops++) {
+        if (seenFibers.has(f)) continue;
+        seenFibers.add(f);
+        var fiberSessionId = propsSessionId(f) || stateSessionId(f);
+        if (fiberSessionId) return fiberSessionId;
+      }
+    }
+
+    // DOM fallback requires an explicit tab-to-pane binding.
+    var paneId = tab.getAttribute('aria-controls') || tab.getAttribute('data-pane-id') || '';
+    var pane = paneId && document.getElementById ? document.getElementById(paneId) : null;
+    if (!pane) return null;
+    var partId = pane.getAttribute('data-part-id') || '';
+    var domMatch = /^part-(session_[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?:-|$)/i.exec(partId);
+    if (domMatch && sideChatIds.has(domMatch[1])) return domMatch[1];
+    var parts = pane.querySelectorAll('[data-part-id^="part-session_"]');
+    for (var p = 0; p < parts.length; p++) {
+      partId = parts[p].getAttribute('data-part-id') || '';
+      domMatch = /^part-(session_[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?:-|$)/i.exec(partId);
+      if (domMatch && sideChatIds.has(domMatch[1])) return domMatch[1];
+    }
+    return null;
+  }
+
+  function removeSideChatMenuItems() {
+    var items = document.querySelectorAll('[' + SIDECHAT_MENU_ATTR + ']');
+    for (var i = 0; i < items.length; i++) items[i].remove();
+  }
+
+  function sideChatMenuVisible(menu) {
+    for (var node = menu; node && node.nodeType === 1; node = node.parentElement) {
+      if (node.hasAttribute && (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true')) return false;
+      var cls = node.getAttribute && node.getAttribute('class');
+      if (cls && /(^|\s)ant-dropdown-hidden(\s|$)/.test(cls)) return false;
+      if (node.style && (node.style.display === 'none' || node.style.visibility === 'hidden')) return false;
+    }
+    if (typeof menu.checkVisibility === 'function' && !menu.checkVisibility({ visibilityProperty: true })) return false;
+    if (typeof menu.getClientRects === 'function' && !menu.getClientRects().length) return false;
+    return true;
+  }
+
+  function injectSideChatMenu(allowExisting) {
+    if (disposed || !sideChatMenuState) return;
+    var state = sideChatMenuState;
+    if (!state.tab || !state.tab.isConnected || !sideChatIds.has(state.sessionId)) {
+      sideChatMenuState = null;
+      if (sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
+      removeSideChatMenuItems();
+      return;
+    }
+    var menu = state.menu;
+    if (!menu) {
+      var menus = document.querySelectorAll(SIDECHAT_MENU_SELECTOR);
+      // Capture skips existing menus; retry may bind one because the host reuses its portal node.
+      for (var pass = 0; pass < (allowExisting ? 2 : 1) && !menu; pass++) {
+        for (var i = menus.length - 1; i >= 0; i--) {
+          if (state.existingMenus && state.existingMenus.has(menus[i]) && (pass === 0 || !allowExisting)) continue;
+          if (sideChatMenuVisible(menus[i]) && menus[i].querySelector('[role="menuitem"]')) { menu = menus[i]; break; }
+        }
+      }
+      if (!menu) return;
+      state.menu = menu;
+    }
+    if (!menu.isConnected || !sideChatMenuVisible(menu) || !menu.querySelector('[role="menuitem"]')) {
+      sideChatMenuState = null;
+      if (sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
+      removeSideChatMenuItems();
+      return;
+    }
+    if (menu.querySelector('[' + SIDECHAT_MENU_ATTR + ']')) return;
+    var hostItem = menu.querySelector('[role="menuitem"]');
+    if (hostItem) {
+      var hostInner = hostItem.querySelector('.matrix-menu-item');
+      var hostText = hostInner ? hostInner.querySelector('.desktop-text-ui-body') : null;
+      var li = document.createElement('li');
+      li.setAttribute('role', 'menuitem');
+      li.setAttribute('tabindex', '0');
+      li.setAttribute('data-mavis-menu-item-key', 'mmx-copy-sidechat-session-id');
+      li.setAttribute(SIDECHAT_MENU_ATTR, '1');
+      li.className = hostItem.className || 'ant-dropdown-menu-item';
+      var title = document.createElement('span');
+      title.className = hostItem.firstElementChild ? hostItem.firstElementChild.className : 'ant-dropdown-menu-title-content';
+      var inner = document.createElement('div');
+      inner.className = hostInner && hostInner.className ? hostInner.className : 'matrix-menu-item px-2 py-1 flex items-center';
+      var label = document.createElement('div');
+      label.className = hostText && hostText.className ? hostText.className : 'desktop-text-ui-body flex min-w-0 flex-1 items-center';
+      label.textContent = '复制会话 ID';
+      var shortcut = document.createElement('span');
+      shortcut.textContent = 'Ctrl+Alt+C';
+      shortcut.style.marginLeft = 'auto';
+      shortcut.style.opacity = '0.55';
+      inner.appendChild(label);
+      title.appendChild(inner);
+      li.appendChild(title);
+      li.appendChild(shortcut);
+      li.addEventListener('click', function (ev) {
+        if (!ev || ev.isTrusted !== true) return;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            var pending = navigator.clipboard.writeText(state.sessionId);
+            if (pending && typeof pending.catch === 'function') pending.catch(function () {});
+          }
+        } catch (e) {}
+      });
+      menu.appendChild(li);
+    }
+  }
+
+  function onSideChatContextMenu(ev) {
+    if (sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
+    removeSideChatMenuItems();
+    sideChatMenuState = null;
+    if (disposed || !ev || ev.isTrusted !== true) return;
+    var target = ev.target;
+    var tab = target && target.closest ? target.closest('[data-testid^="sidechat-tab-"][role="tab"]') : null;
+    if (!tab) return;
+    var sessionId = sideChatSessionId(tab);
+    if (!sessionId) return;
+    var existingMenus = new Set();
+    var priorMenus = document.querySelectorAll(SIDECHAT_MENU_SELECTOR);
+    for (var i = 0; i < priorMenus.length; i++) existingMenus.add(priorMenus[i]);
+    sideChatMenuState = { tab: tab, sessionId: sessionId, existingMenus: existingMenus };
+    injectSideChatMenu();
+    // Host may mount its portal menu after the contextmenu handler returns.
+    sideChatMenuRetry = window.setTimeout(function () {
+      sideChatMenuRetry = 0;
+      injectSideChatMenu(true);
+      if (sideChatMenuState && !sideChatMenuState.menu) {
+        sideChatMenuState = null;
+        removeSideChatMenuItems();
+      }
+    }, 80);
+  }
+
   function apply() {
     if (disposed) return { rows: 0, painted: 0, matched: 0, removed: 0, skipped: 'disposed' };
     var map = cfg.status || {};
@@ -1938,6 +2112,9 @@ function __mmxStatusMain(cfg) {
     subtree: true,
     characterData: false,
   });
+
+  sideChatMenuObserver = new MutationObserver(function () { injectSideChatMenu(); });
+  sideChatMenuObserver.observe(mount, { childList: true, subtree: true });
 
   // Subscribe to the host event bus BEFORE the first apply() below, so the
   // very first paint already sees the cloud sessions that are running. A
@@ -5212,6 +5389,7 @@ function __mmxStatusMain(cfg) {
   document.addEventListener('click', onPinnedMoreClick, true);
   // Observation only -- nothing is prevented, stopped or replaced here.
   document.addEventListener('contextmenu', onContextMenu, true);
+  document.addEventListener('contextmenu', onSideChatContextMenu, true);
   // NOTE: the menu watch's own click listener is NOT registered here. It is
   // registered by startTopmostWatch and removed by stopTopmostWatch, so its
   // lifetime is exactly the watch's lifetime. A document-level listener owned
@@ -6913,8 +7091,12 @@ function __mmxStatusMain(cfg) {
     // (rows / painted / removed / unknownIds) were unobservable and a stale-dot
     // regression could not be asserted by any test. Return the paint stats and
     // carry the collapse result inside them.
-    refresh: function (nextStatus, newMainSessions, activeRunningMetadata, runningSubagents) {
+    refresh: function (nextStatus, newMainSessions, activeRunningMetadata, runningSubagents, nextSideChatSessionIds) {
       cfg.status = nextStatus || {};
+      if (nextSideChatSessionIds !== undefined) {
+        setSideChatSessionIds(nextSideChatSessionIds);
+        cfg.sideChatSessionIds = nextSideChatSessionIds;
+      }
       // 第三参：daemon 下发的活跃运行元数据，存进 cfg 供 apply() 转发给上浮段。
       // 第二参 newMainSessions 页面侧照旧不读（new-main 语义不动）。
       // 2026-12-20 更新：第二参已接入 newMainSessionsTick 自动置顶，旧行为不再成立。
@@ -6947,6 +7129,11 @@ function __mmxStatusMain(cfg) {
       window.removeEventListener('mavis:status-refresh', handler);
       try { document.removeEventListener('click', onPinnedMoreClick, true); } catch (e) {}
       try { document.removeEventListener('contextmenu', onContextMenu, true); } catch (e) {}
+      try { document.removeEventListener('contextmenu', onSideChatContextMenu, true); } catch (e) {}
+      try { if (sideChatMenuObserver) sideChatMenuObserver.disconnect(); } catch (e) {}
+      if (typeof sideChatMenuRetry !== 'undefined' && sideChatMenuRetry) { window.clearTimeout(sideChatMenuRetry); sideChatMenuRetry = 0; }
+      if (typeof sideChatMenuState !== 'undefined') sideChatMenuState = null;
+      if (typeof removeSideChatMenuItems === 'function') removeSideChatMenuItems();
       for (var tt = 0; tt < topmostTimers.length; tt++) window.clearTimeout(topmostTimers[tt]);
       // Straight after the timer loop, and for the same reason as in
       // onContextMenu: a MutationObserver attached to the document outlives
@@ -7007,6 +7194,7 @@ function __mmxStatusMain(cfg) {
 
   window[GLOBAL] = api;
   if (cfg.newMainSessions !== undefined) newMainSessionsAccept(cfg.newMainSessions);
+  setSideChatSessionIds(cfg.sideChatSessionIds);
   var initial = apply();
   var collapseResult = enforceNoAutoExpand();
   return { ok: true, initial: initial, collapse: collapseResult, cloud: cloudSub };
@@ -7055,6 +7243,7 @@ export function buildBootstrapExpression(cfg) {
     // 活跃运行元数据（daemon 下发的 { id, activeRunningSequence, activeRunningSinceMs,
     // sortable } 数组）。缺省空数组，调用方显式给值时覆盖。
     activeRunningMetadata: [],
+    sideChatSessionIds: [],
     // A13: 服务器侧时间。daemon 在每一次注入时把当时的时间带进来，页面用它初始化
     // lastRefreshAt。缺省就是 undefined，页面退回"注入那一刻的页面时间"——那正是
     // 没有 daemon 时（手动注入、离线套件）该有的行为。
@@ -7065,7 +7254,7 @@ export function buildBootstrapExpression(cfg) {
   return `(${PAGE_FN})(${JSON.stringify(full)})`;
 }
 
-export function buildRefreshExpression(statusMap, newMainSessions, activeRunningMetadata, runningSubagents) {
+export function buildRefreshExpression(statusMap, newMainSessions, activeRunningMetadata, runningSubagents, sideChatSessionIds) {
   // topmost is a pure READ of the page: it resolves the host's own pin hook and
   // reports what it found, it never pins anything. It rides along with the
   // periodic refresh so the daemon log carries the capability and its reason
@@ -7086,11 +7275,13 @@ export function buildRefreshExpression(statusMap, newMainSessions, activeRunning
   // separate change and may simply ignore it until then.
   // 2026-12-20 更新：页面侧 refresh 已接入第二参（调用 newMainSessionsAccept 并同步 cfg.newMainSessions），不再忽略；单参旧调用仍兼容。
   const args = [JSON.stringify(statusMap)];
-  if (newMainSessions !== undefined || activeRunningMetadata !== undefined || runningSubagents !== undefined)
+  if (newMainSessions !== undefined || activeRunningMetadata !== undefined || runningSubagents !== undefined || sideChatSessionIds !== undefined)
     args.push(JSON.stringify(newMainSessions) ?? 'undefined');
-  if (activeRunningMetadata !== undefined || runningSubagents !== undefined)
+  if (activeRunningMetadata !== undefined || runningSubagents !== undefined || sideChatSessionIds !== undefined)
     args.push(JSON.stringify(activeRunningMetadata) ?? 'undefined');
-  if (runningSubagents !== undefined) args.push(JSON.stringify(runningSubagents));
+  if (runningSubagents !== undefined || sideChatSessionIds !== undefined)
+    args.push(JSON.stringify(runningSubagents) ?? 'undefined');
+  if (sideChatSessionIds !== undefined) args.push(JSON.stringify(sideChatSessionIds));
   return `(function(){var a=window.${GLOBAL};if(!a)return {ok:false,reason:'not-installed'};try{a.__sentAt=Date.now();}catch(e){}return {ok:true,stats:a.refresh(${args.join(',')}),topmost:a.topmost(),topmostDiag:(function(){try{return a.topmostDiag();}catch(e){return {available:false,error:'collector-threw'};}})()};})()`;
 }
 
