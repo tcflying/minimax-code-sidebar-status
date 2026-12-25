@@ -743,6 +743,177 @@ try {
     check(['e', 'b']);
   }
 
+  // Cancelling the super pin is also valid when the native row is grouped.
+  // Model the current host's three-argument pin callback and its RAW order.
+  {
+    const kept = 'mvs_kept', missing = 'mvs_missing', other = 'mvs_other', late = 'mvs_late';
+    const delayed = row(late);
+    const grouped = row(other);
+    const nestedAgent = grouped.appendChild(row(late));
+    const sections = root.appendChild(el('div', { 'data-testid': 'sidebar-sections' }));
+    const pinnedBlock = sections.appendChild(el('div', { 'data-sidebar-block-id': 'pinned' }));
+    pinnedBlock.appendChild(section);
+    const scope = sections.appendChild(el('div', { 'data-sidebar-block-id': 'projects' }, [row(kept), row(missing), grouped, delayed]));
+    // The old render can still display a super item as its source remounts.
+    // Only the sibling project rows carry the usable host callback.
+    pinnedBlock.appendChild(row(missing));
+    pinnedBlock.appendChild(row(late));
+    const hidden = list.appendChild(row(kept));
+    hidden.style.display = 'none';
+    const ref = id => ({ type: 'session', id });
+    let order = [ref(other), ref(kept)];
+    const calls = [];
+    const host = {
+      getSessionInfo(id) { return { id }; },
+      pinSession(id, pinned, index) { calls.push([id, pinned, index]); return true; },
+    };
+    const reactRoot = fiber({ tag: 3 });
+    reactRoot.stateNode = { current: reactRoot };
+    const attach = node => {
+      const snapshot = order;
+      function handlePinSession(id, pinned, index) {
+        assert.equal(snapshot, order, 'must read the current host order');
+        assert.ok(host.getSessionInfo(id));
+        assert.equal(pinned, true, 'must explicitly pin, never toggle');
+        const next = snapshot.filter(item => item.id !== id);
+        next.splice(index, 0, ref(id));
+        commit(next);
+        return host.pinSession(id, pinned, index);
+      }
+      const noop = () => {};
+      const hooks = { memoizedState: [handlePinSession, [() => false, snapshot, 'local', {}, noop, noop, noop]] };
+      attachFiber(node, fiber({ parent: fiber({ hooks, parent: reactRoot }) }));
+    };
+    function commit(next) {
+      order = next;
+      for (const node of [...scope.children, hidden, nestedAgent]) if (node !== delayed || node.hasHost) attach(node);
+    }
+    commit(order);
+    storage.set(key, JSON.stringify([kept, missing, late]));
+    inject();
+    star(panel(), kept);
+    assert.deepEqual(order.map(item => item.id), [other, kept], 'hidden native duplicate stays in its slot');
+    assert.equal(hidden.hasAttribute('data-mmx-super-source'), false, 'native row is restored');
+    assert.deepEqual(calls, [], 'already pinned must never write to the host');
+    star(panel(), missing);
+    assert.deepEqual(JSON.parse(storage.get(key)), [late], 'super removal is persisted immediately');
+    assert.deepEqual(calls, [[missing, true, 0]], 'missing native pin is added exactly once');
+    assert.deepEqual(order.map(item => item.id), [missing, other, kept], 'other pins keep their relative order');
+    await Promise.resolve();
+    settle();
+    star(panel(), late);
+    assert.deepEqual(JSON.parse(storage.get(key)), [], 'super removal persists while the host is unavailable');
+    assert.equal(calls.length, 1, 'a nested duplicate cannot provide the host write capability');
+    delayed.hasHost = true;
+    attach(delayed);
+    const payload = { startedAtMs: 1, observedAtMs: 3, available: true, sequence: 1,
+      candidates: [{ id: late, createdAtMs: 2 }] };
+    window.__mmxStatus.refresh({}, payload);
+    window.__mmxStatus.refresh({}, payload);
+    assert.deepEqual(calls, [[missing, true, 0], [late, true, 0]], 'overlap with a delivery shares one native pin');
+    assert.deepEqual(window.__mmxStatus.refresh({}, payload).newMainSessions.acknowledged, [late]);
+    await Promise.resolve();
+    commit(order.filter(item => item.id !== late));
+    window.__mmxStatus.refresh({}, payload);
+    settle();
+    assert.equal(calls.length, 2, 'manual unpin after confirmation is respected even on replay');
+    root.appendChild(section);
+    sections.remove();
+    hidden.remove();
+  }
+
+  // Collapsed project rows may never mount while the user stays in this view.
+  {
+    const missing = 'mvs_collapsed', readOnly = 'mvs_readonly', blocked = 'mvs_blocked';
+    const revoked = 'mvs_revoked', alien = 'mvs_alien', expired = 'mvs_expired', alreadyPinned = 'mvs_alreadyPinned';
+    const sections = root.appendChild(el('div', { 'data-testid': 'sidebar-sections' }));
+    sections.appendChild(section);
+    const witness = sections.appendChild(row('mvs_witness'));
+    const sameIdWithoutFiber = row(blocked);
+    const calls = [];
+    const reactRoot = fiber({ tag: 3 });
+    reactRoot.stateNode = { current: reactRoot };
+    const host = { getSessionInfo: id => ({ id }), pinSession: (...args) => (calls.push(args), true) };
+    let order = [{ type: 'session', id: 'mvs_witness' }];
+    const attach = (node, rollover = false) => {
+      const snapshot = order;
+      const probe = id => id === readOnly;
+      const noop = () => {};
+      function handlePinSession(id, pinned, slot) {
+        assert.equal(snapshot, order, 'witness uses current order');
+        assert.ok(host.getSessionInfo(id));
+        if (!rollover) {
+          order = snapshot.slice();
+          order.splice(slot, 0, { type: 'session', id });
+          attach(witness);
+        }
+        return host.pinSession(id, pinned, slot);
+      }
+      const hooks = { memoizedState: [handlePinSession, [probe, snapshot, 'local', {}, noop, noop, noop]] };
+      attachFiber(node, fiber({ parent: fiber({ hooks, parent: reactRoot }) }));
+    };
+    attach(witness);
+    let time = 20_000;
+    globals.Date = class extends Date { static now() { return time; } };
+    const refresh = (sequence, restoreEligible, available = true) => window.__mmxStatus.refresh({}, {
+      startedAtMs: 1, observedAtMs: sequence + 1, sequence, available, candidates: [], restoreEligible,
+    }).newMainSessions;
+    storage.set(key, JSON.stringify([missing, readOnly, blocked, revoked, expired, alreadyPinned]));
+    inject();
+    refresh(1);
+    star(panel(), missing);
+    assert.deepEqual(refresh(2, [missing]).restoreRequested, [missing], 'an unsolicited response only causes a new request');
+    assert.deepEqual(calls, [], 'cannot borrow a callback before this removal is requested');
+    time += 9_000;
+    assert.deepEqual(refresh(2, [missing]).restoreRequested, [missing], 'the same observation cannot authorise the restore');
+    assert.deepEqual(calls, []);
+    assert.equal(refresh(3, [alien, missing]).restoreRequested, undefined);
+    assert.deepEqual(calls, [[missing, true, 0]], 'fresh daemon proof after 8s restores an unmounted project row');
+    await Promise.resolve();
+    settle();
+    order = order.filter(item => item.id !== missing);
+    attach(witness);
+    refresh(4, [missing]);
+    assert.equal(calls.length, 1, 'replay after success does not undo manual unpin');
+
+    star(panel(), readOnly);
+    star(panel(), blocked);
+    assert.deepEqual(refresh(5).restoreRequested, [readOnly, blocked]);
+    sections.appendChild(sameIdWithoutFiber);
+    assert.deepEqual(refresh(6, [readOnly, blocked]).restoreRequested, [readOnly]);
+    assert.equal(calls.length, 1, 'target read-only and mounted-but-unproven rows cannot borrow a callback');
+    sameIdWithoutFiber.remove();
+    const conflict = sections.appendChild(row('mvs_otherWitness'));
+    attach(conflict, true);
+    refresh(7);
+    refresh(8, [blocked]);
+    assert.equal(calls.length, 1, 'disagreeing live callbacks are refused');
+    conflict.remove();
+    star(panel(), revoked);
+    refresh(9);
+    const manual = list.appendChild(row(revoked));
+    settle();
+    star(list, revoked);
+    manual.remove();
+    refresh(10, [revoked, blocked], false);
+    refresh(11, [revoked, blocked]);
+    assert.equal(calls.length, 1, 'revoked requests and proof from before an unavailable delivery cannot write');
+    star(panel(), alreadyPinned);
+    order = [{ type: 'session', id: alreadyPinned }, ...order];
+    attach(witness);
+    refresh(12);
+    assert.ok(!refresh(13, [alreadyPinned]).restoreRequested?.includes(alreadyPinned));
+    assert.equal(calls.length, 1, 'a target already present in the live host order is left in place');
+    star(panel(), expired);
+    assert.ok(refresh(14).restoreRequested?.includes(expired));
+    time += 31_000;
+    assert.equal(refresh(15, [expired]).restoreRequested, undefined);
+    assert.equal(calls.length, 1, 'expired requests cannot write even with a fresh positive response');
+    delete globals.Date;
+    root.appendChild(section);
+    sections.remove();
+  }
+
   for (const raw of ['{', '{}', '[null, 3, " ", ""]']) {
     storage.set(key, raw);
     inject();

@@ -356,12 +356,12 @@ check('tick 内每个 evaluateWithRetry 调用点都挂了处理', bareCalls.len
 check('tick 内不存在 %10 才处理一次的裸分支', !/ticks\s*%\s*\d+\s*===/.test(tickBody));
 check(
   'tick 对 promise 同时给了成功与失败处理',
-  /Promise\.resolve\(p\)\s*\n?\s*\.then\(\(res\) => onTickOk\(res, tickNo\), onTickErr\)/.test(tickBody)
+  /Promise\.resolve\(p\)\s*\n?\s*\.then\(\(res\) => onTickOk\(res, tickNo, session, epoch\), onTickErr\)/.test(tickBody)
 );
-check('tick 处理链尾部还有 .catch 兜底', /\.then\(\(res\) => onTickOk\(res, tickNo\), onTickErr\)\s*\n?\s*\.catch\(/.test(tickBody));
+check('tick 处理链尾部还有 .catch 兜底', /\.then\(\(res\) => onTickOk\(res, tickNo, session, epoch\), onTickErr\)\s*\n?\s*\.catch\(/.test(tickBody));
 check(
   'tick 日志用发起该请求的 tick 号，而不是结算时的计数',
-  /function onTickOk\(res, tickNo\)/.test(daemonSrc) &&
+  /function onTickOk\(res, tickNo, session, epoch\)/.test(daemonSrc) &&
     /if \(tickNo % logEvery === 0\)/.test(daemonSrc) &&
     /const tickNo = \+\+state\.ticks/.test(tickBody)
 );
@@ -371,7 +371,8 @@ check('setInterval 只出现一次且回调是具名 tick', (daemonSrc.match(/se
 // (never created) promise cannot escape.
 check(
   'tick 的 try/catch 只兜同步抛出且立刻 return',
-  /try\s*\{\s*p = getSession\(\)\.evaluateWithRetry\(expression\);\s*\}\s*catch \(e\) \{\s*noteFailure\('刷新调用同步抛出', e\);\s*return;\s*\}/.test(tickBody)
+  /try\s*\{\s*db\.refresh\(\);\s*session = getSession\(\);\s*\}\s*catch \(e\) \{\s*noteFailure\('tick 异常', e\);\s*return;\s*\}/.test(tickBody) &&
+    /try\s*\{\s*p = session\.evaluateWithRetry\(expression\);\s*\}\s*catch \(e\) \{\s*noteFailure\('刷新调用同步抛出', e\);\s*return;\s*\}/.test(tickBody)
 );
 check('daemon.mjs 注册了 unhandledRejection 兜底', /process\.on\('unhandledRejection'/.test(daemonSrc));
 check('daemon.mjs 注册了 uncaughtException 兜底', /process\.on\('uncaughtException'/.test(daemonSrc));

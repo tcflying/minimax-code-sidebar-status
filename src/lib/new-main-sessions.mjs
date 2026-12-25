@@ -11,13 +11,12 @@
 // STATIC predicate over metadata columns:
 //
 //     created after the run boundary, no parent, kind = conversation,
-//     visibility = visible, not archived
+//     visibility = visible, not archived, verified local user source
 //
 // It reads nothing from the host and it does not claim which session is root.
-// A visible parentless fork is shown by the host as an independent
-// conversation, so it counts as a new conversation here -- root is not
-// required. Rows that carry a parent, or whose kind is not 'conversation', are
-// excluded by the predicate itself; that is a rule, not a measurement.
+// A visible parentless fork can qualify when its creation source is the user.
+// Agent-created and scheduled conversations can also be parentless and are
+// filtered using the provenance classification from status-db.mjs.
 //
 // Visibility has to be explicit. Only the literal string 'visible' is
 // eligible: an explicit 'hidden' or 'unknown' row is rejected on its own (it
@@ -30,8 +29,7 @@
 // NULL through untouched on purpose, so this module must not assume the
 // database has no NULLs.
 //
-// Inputs are metadata columns only: id, created_at_ms, parent_session_id,
-// session_kind, archived, visibility. Titles and bodies are NOT inputs.
+// Inputs are metadata only, including the normalized sessionSource label.
 //
 // The read-only capability probe (cap.probe) is a WRITE-permission probe, not
 // a root/main classifier, so nothing here consumes it as a parent signal.
@@ -75,6 +73,7 @@ function metaDiff(a, b) {
   if (a.sessionKind !== b.sessionKind) return 'kind-changed';
   if (a.visibility !== b.visibility) return 'visibility-changed';
   if (a.archived !== b.archived) return 'archived';
+  if (a.sessionSource !== b.sessionSource) return 'source-changed';
   return null;
 }
 
@@ -82,7 +81,7 @@ function parseRow(row, index) {
   if (!row || typeof row !== 'object') {
     throw new TypeError(`observe(): row ${index} is not an object`);
   }
-  const { id, createdAtMs, parentSessionId, sessionKind, archived, visibility } = row;
+  const { id, createdAtMs, parentSessionId, sessionKind, archived, visibility, sessionSource } = row;
   // A MISSING column (undefined) means the query did not select it, so the
   // whole read is untrustworthy and is refused. A NULL is a database value the
   // detector cannot use: that row is rejected and counted, and the read
@@ -125,6 +124,7 @@ function parseRow(row, index) {
     parentKey: parentSessionId === null ? '' : parentSessionId,
     sessionKind,
     archived,
+    sessionSource: typeof sessionSource === 'string' ? sessionSource : null,
     // Only the literal 'visible' is eligible. A NULL visibility means "not
     // known to be visible".
     visibility: typeof visibility === 'string' ? visibility : 'unknown',
@@ -325,6 +325,11 @@ export function createNewMainSessionDetector({
         continue;
       }
 
+      if (r.sessionSource !== 'user') {
+        count(rejectedCounts, 'source-not-user');
+        continue;
+      }
+
       // Eligible. At the ledger limit, fail closed: the id is dropped and
       // reported instead of evicting an older entry -- evicting a judged id
       // would let it be judged again later and reported twice.
@@ -339,6 +344,7 @@ export function createNewMainSessionDetector({
         createdAtMs: r.createdAtMs,
         parentKey: r.parentKey,
         sessionKind: r.sessionKind,
+        sessionSource: r.sessionSource,
         archived: r.archived,
         visibility: r.visibility,
         state: STATE.CANDIDATE,

@@ -636,6 +636,7 @@ console.log('\n=== 8. 复查补测：raw order 非 session、失败/手工候选
   const metaRow = (over = {}) => ({
     id: 'mvs_row00001',
     createdAtMs: T0 + 1000,
+    sessionSource: 'user',
     parentSessionId: null,
     sessionKind: 'conversation',
     visibility: 'visible',

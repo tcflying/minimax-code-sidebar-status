@@ -53,6 +53,7 @@ function row(over = {}) {
     sessionKind: 'conversation',
     visibility: 'visible',
     archived: 0,
+    sessionSource: 'user',
     ...over,
   };
 }
@@ -644,6 +645,157 @@ console.log('\n=== 13. 坏日志不阻颜色；额度耗尽有诊断 ===');
     feed2.snapshot().detector.overflow.dropped === droppedBefore &&
     feed2.snapshot().detector.retired.some((r) => r.id === 'mvs_lim00001' && r.reason === 'acknowledged'),
     JSON.stringify(afterAck.candidates) + ' retired=' + JSON.stringify(feed2.snapshot().detector.retired));
+}
+
+console.log('\n=== 14. 来源在回执前变化 ===');
+{
+  const feed = createNewMainFeed({ startedAtMs: T0 });
+  const manual = row({ id: 'mvs_manual' });
+  feed.observeMetadata([], { observedAtMs: T0 });
+  feed.observeMetadata([manual], { observedAtMs: T0 + 1010 });
+  const pending = feed.observeMetadata([manual], { observedAtMs: T0 + 1020 });
+  check('14.1 首次确认的用户会话已待投递', pending.candidates.some((c) => c.id === manual.id));
+  const changed = feed.observeMetadata([{ ...manual, sessionSource: 'scheduled' }], { observedAtMs: T0 + 1030 });
+  check('14.2 新出现的计划任务关联撤回未回执候选', changed.candidates.length === 0);
+  const restored = feed.observeMetadata([manual], { observedAtMs: T0 + 1040 });
+  check('14.3 撤回后不会重新发给页面', restored.candidates.length === 0);
+
+  const later = row({ id: 'mvs_later', createdAtMs: T0 + 1050 });
+  feed.observeMetadata([later], { observedAtMs: T0 + 1060 });
+  const pendingAgent = feed.observeMetadata([later], { observedAtMs: T0 + 1070 });
+  check('14.4 识别成 Agent 前处于待投递', pendingAgent.candidates.some((c) => c.id === later.id));
+  const agent = feed.observeMetadata([{ ...later, sessionSource: 'agent' }], { observedAtMs: T0 + 1080 });
+  check('14.5 待回执会话一旦识别为 Agent 就撤回', agent.candidates.length === 0);
+  const afterAgent = feed.observeMetadata([later], { observedAtMs: T0 + 1090 });
+  check('14.6 撤回以后即使再次读到用户来源也不重新投递', afterAgent.candidates.length === 0);
+}
+
+console.log('\n=== 15. 生产 feed 等第三次观察 ===');
+{
+  const feed = createNewMainFeed({ startedAtMs: T0, requireThirdObservation: true });
+  const manual = row({ id: 'mvs_thirdUser' });
+  const late = row({ id: 'mvs_thirdAgent' });
+  feed.observeMetadata([], { observedAtMs: T0 });
+  feed.observeMetadata([manual, late], { observedAtMs: T0 + 1001 });
+  const second = feed.observeMetadata([manual, late], { observedAtMs: T0 + 1002 });
+  check('15.1 两次 user 后发送列表仍为空', second.candidates.length === 0);
+  const third = feed.observeMetadata([manual, { ...late, sessionSource: 'agent' }], { observedAtMs: T0 + 1003 });
+  check('15.2 第三次观察仅发送仍为用户的会话', third.candidates.map((c) => c.id).join(',') === manual.id);
+  const fourth = feed.observeMetadata([manual, late], { observedAtMs: T0 + 1004 });
+  check('15.3 标记 Agent 后不重新判断', fourth.candidates.map((c) => c.id).join(',') === manual.id);
+}
+
+console.log('\n=== 16. 恢复资格仅答复本连接请求 ===');
+{
+  const visible = row({ id: 'mvs_active', createdAtMs: T0 - 10, sessionSource: 'agent' });
+  const archived = row({ id: 'mvs_archived', archived: 1 });
+  const child = row({ id: 'mvs_child', parentSessionId: visible.id });
+  const duplicate = row({ id: 'mvs_duplicate' });
+  const hidden = row({ id: 'mvs_hidden', visibility: 'hidden' });
+  const unrequested = row({ id: 'mvs_unrequested' });
+  const beyondLimit = row({ id: 'mvs_beyondLimit' });
+  const rows = [visible, archived, child, duplicate, duplicate, hidden, unrequested, beyondLimit];
+  const requested = [
+    'bad', visible.id, visible.id, archived.id, child.id, duplicate.id, hidden.id,
+    ...Array.from({ length: 27 }, (_, i) => `mvs_unknown${i}`), beyondLimit.id,
+  ];
+  const restoreReply = (ids) => ({ startedAtMs: T0, restoreRequested: ids, acknowledged: [] });
+  const payloadAt = (s, i) => refreshArgs(s.sent[i])?.[1];
+  const feed = createNewMainFeed({ startedAtMs: T0 });
+  let reply = { ok: true, stats: { newMainSessions: restoreReply(requested) } };
+  let failMetadata = false;
+  let session = fakeSession({ respond: () => Promise.resolve(reply) });
+  const loop = createRefreshLoop({
+    getSession: () => session,
+    setSession: () => {},
+    db: { ...fakeDb({ rows }), sessionMetadata() { return failMetadata ? null : rows; } },
+    feed,
+    initialNewMainReceipt: restoreReply([visible.id]),
+    autoStart: false,
+  });
+  loop.tick();
+  await sleep(0);
+  check('16.1 首次 bootstrap 回执从下次刷新收到资格',
+    payloadAt(session, 0)?.restoreEligible?.join(',') === visible.id);
+  loop.tick();
+  await sleep(0);
+  check('16.2 排除未知、归档、子会话、隐藏、重复、未请求及超额 ID，已知旧 Agent 可以恢复',
+    payloadAt(session, 1)?.restoreEligible?.join(',') === visible.id);
+  failMetadata = true;
+  reply = { ok: true };
+  loop.tick();
+  await sleep(0);
+  check('16.3 元数据读取不可用时无合格项', !payloadAt(session, 2)?.restoreEligible?.length);
+  failMetadata = false;
+  loop.tick();
+  await sleep(0);
+  check('16.4 失败请求不会缓存到下次可读时', !payloadAt(session, 3)?.restoreEligible?.length);
+  reply = { ok: true, stats: { newMainSessions: restoreReply([visible.id]) } };
+  loop.tick();
+  await sleep(0);
+  session = fakeSession();
+  loop.tick();
+  await sleep(0);
+  check('16.5 新连接收不到上一连接的恢复资格', !payloadAt(session, 0)?.restoreEligible?.length);
+
+  let resolveOld;
+  session = fakeSession({ respond: () => new Promise((resolve) => { resolveOld = resolve; }) });
+  loop.tick();
+  session = fakeSession();
+  resolveOld(reply);
+  await sleep(0);
+  loop.tick();
+  await sleep(0);
+  check('16.6 旧连接迟到回复不会获得新连接上的恢复资格', !payloadAt(session, 0)?.restoreEligible?.length);
+  loop.stop();
+
+  let injected = false;
+  const rebootSession = fakeSession({ respond(expr) {
+    if (expr.includes('__mmxStatusMain')) {
+      injected = true;
+      return { ok: true, initial: { newMainSessions: restoreReply([visible.id]) } };
+    }
+    return injected ? { ok: true } : { ok: false, reason: 'not-installed' };
+  } });
+  const rebootLoop = createRefreshLoop({
+    getSession: () => rebootSession,
+    setSession: () => {},
+    db: fakeDb({ rows }),
+    feed: createNewMainFeed({ startedAtMs: T0 }),
+    autoStart: false,
+    rebootBaseMs: 1,
+  });
+  rebootLoop.tick();
+  for (let i = 0; i < 300 && rebootLoop.state.reboots === 0; i++) await sleep(10);
+  rebootLoop.tick();
+  await sleep(0);
+  check('16.7 重新注入回执从下一次正常刷新收到资格',
+    rebootLoop.state.reboots === 1 && payloadAt(rebootSession, 2)?.restoreEligible?.join(',') === visible.id);
+  rebootLoop.stop();
+}
+
+console.log('\n=== 17. 获取连接同步抛出 ===');
+{
+  const session = fakeSession();
+  let failGet = true;
+  const loop = createRefreshLoop({
+    getSession() {
+      if (failGet) throw new Error('session getter failed');
+      return session;
+    },
+    setSession: () => {},
+    db: fakeDb(),
+    autoStart: false,
+  });
+  loop.tick();
+  check('17.1 getter 错误受同步保护，跳过写入并计入失败',
+    session.sent.length === 0 && loop.state.consecutiveFailures === 1 && loop.state.lastError === 'session getter failed');
+  failGet = false;
+  loop.tick();
+  await sleep(0);
+  check('17.2 getter 恢复后下一趟正常发出并清除失败计数',
+    session.sent.length === 1 && loop.state.consecutiveFailures === 0);
+  loop.stop();
 }
 
 console.log(`\npass=${pass} fail=${fail}`);

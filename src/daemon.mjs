@@ -219,6 +219,7 @@ function sameMetadata(a, b) {
   if (a.sessionKind !== b.sessionKind) return false;
   if (a.visibility !== b.visibility) return false;
   if (a.archived !== b.archived) return false;
+  if (a.sessionSource !== b.sessionSource) return false;
   return true;
 }
 
@@ -274,13 +275,14 @@ export function createNewMainFeed({
   maxTracked = NEW_MAIN_MAX_PENDING,
   candidateTtlMs,
   pendingTtlMs = NEW_MAIN_PENDING_TTL_MS,
+  requireThirdObservation = false,
   log: logFn = () => {},
 } = {}) {
   if (!Number.isSafeInteger(startedAtMs)) {
     throw new TypeError('startedAtMs must be a safe integer');
   }
   const detector = createNewMainSessionDetector({ startedAtMs, maxTracked, candidateTtlMs });
-  /** id -> { id, createdAtMs }. Confirmed, not yet acknowledged by the page. */
+  /** Confirmed candidates, including those waiting for a final production observation. */
   const pending = new Map();
   let sequence = 0;
   /** The moment of the last SUCCESSFUL observation. 0 = never had one. */
@@ -343,6 +345,7 @@ export function createNewMainFeed({
   /** Ascending creation time; same millisecond falls back to the id. */
   function sortedCandidates() {
     return [...pending.values()]
+      .filter((c) => sequence >= c.deliverAfterSequence)
       .sort((a, b) => a.createdAtMs - b.createdAtMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       .map((c) => ({ id: c.id, createdAtMs: c.createdAtMs }));
   }
@@ -418,7 +421,7 @@ export function createNewMainFeed({
         withdraw(p.id);
         continue;
       }
-      if (row.archived !== 0) {
+      if (row.archived !== 0 || row.sessionSource !== 'user') {
         withdraw(p.id);
       }
     }
@@ -460,7 +463,16 @@ export function createNewMainFeed({
         diag('pending 已满，丢弃新事件: ' + c.id);
         continue;
       }
-      if (!pending.has(c.id)) pending.set(c.id, { id: c.id, createdAtMs: c.createdAtMs, pendingSinceMs: observedAtMs });
+      if (!pending.has(c.id)) {
+        // Production waits one more successful metadata read before allowing a
+        // page write. An Agent marker can still arrive after that observation.
+        pending.set(c.id, {
+          id: c.id,
+          createdAtMs: c.createdAtMs,
+          pendingSinceMs: observedAtMs,
+          deliverAfterSequence: sequence + (requireThirdObservation ? 2 : 1),
+        });
+      }
     }
     revalidate(unique, conflicts, observedAtMs);
     sequence += 1;
@@ -529,15 +541,44 @@ export function createNewMainFeed({
  * Read the metadata channel and feed it. Never throws: a metadata failure
  * only makes the NEW channel unavailable, the colour path goes on.
  */
-function observeNewMain(feed, db, observedAtMs = Date.now()) {
+function observeNewMain(feed, db, restoreIds = []) {
   if (!feed) return undefined;
   try {
     const rows = typeof db.sessionMetadata === 'function' ? db.sessionMetadata() : null;
     if (!Array.isArray(rows)) return feed.unavailable('metadata-unavailable');
-    return feed.observeMetadata(rows, { observedAtMs });
+    const payload = feed.observeMetadata(rows, { observedAtMs: Date.now() });
+    if (payload.available && restoreIds.length) {
+      const requested = new Set(restoreIds);
+      const seen = new Set();
+      const eligible = new Set();
+      for (const row of rows) {
+        if (!requested.has(row?.id)) continue;
+        if (seen.has(row.id)) {
+          eligible.delete(row.id);
+          continue;
+        }
+        seen.add(row.id);
+        if (row.archived === 0 && row.visibility === 'visible' && row.sessionKind === 'conversation' &&
+            (row.parentSessionId === null || row.parentSessionId === '')) {
+          eligible.add(row.id);
+        }
+      }
+      payload.restoreEligible = restoreIds.filter((id) => eligible.has(id));
+    }
+    return payload;
   } catch (e) {
     return feed.unavailable('metadata-read-failed:' + (e && e.message ? e.message : String(e)));
   }
+}
+
+function requestedRestoreIds(feed, receipt) {
+  const ids = new Set();
+  if (!feed || receipt?.startedAtMs !== feed.startedAtMs || !Array.isArray(receipt.restoreRequested)) return [];
+  for (const id of receipt.restoreRequested) {
+    if (typeof id === 'string' && /^mvs_[A-Za-z0-9]+$/.test(id)) ids.add(id);
+    if (ids.size === 32) break;
+  }
+  return [...ids];
 }
 
 /** The ids a request actually carried. */
@@ -588,6 +629,7 @@ export function createRefreshLoop({
   // The new-main-session feed is OPTIONAL: an old offline fake db without a
   // metadata channel keeps working exactly as before, with no payload at all.
   feed = null,
+  initialNewMainReceipt = null,
   log: logFn = () => {},
   intervalMs = 2500,
   failureThreshold = FAILURE_THRESHOLD,
@@ -628,6 +670,16 @@ export function createRefreshLoop({
    * receipt that arrives more than a hundred ticks late simply acks nothing.
    */
   const sentByTick = new Map();
+  let restoreEpoch = 0;
+  let restoreRequest = null;
+
+  function queueRestore(session, epoch, receipt) {
+    if (state.stopped || epoch !== restoreEpoch || session !== getSession()) return;
+    const ids = requestedRestoreIds(feed, receipt);
+    if (ids.length) restoreRequest = { session, ids };
+  }
+
+  if (initialNewMainReceipt) queueRestore(getSession(), restoreEpoch, initialNewMainReceipt);
 
   /** Reinstall the payload after the renderer document was replaced. */
   async function runReboot() {
@@ -640,7 +692,7 @@ export function createRefreshLoop({
         try {
           db.refresh();
           const session = getSession();
-          const newMain = feed ? feed.payload() : undefined;
+          const newMain = observeNewMain(feed, db);
           const activeMeta = typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [];
           const boot = await session.evaluateWithRetry(
             // sentAt: A13 的起点。这一次【重新注入】本身就是最新的一次服务器刷新，
@@ -661,11 +713,12 @@ export function createRefreshLoop({
             state.notInstalled = 0;
             state.rebootBackoffMs = rebootBaseMs;
             logFn('重新注入成功:', safeJson(boot && boot.initial));
-            applyNewMainReceipt(
-              feed,
-              boot && boot.initial && boot.initial.newMainSessions,
-              sentNewMainIds(newMain)
-            );
+            const receipt = boot?.initial?.newMainSessions;
+            applyNewMainReceipt(feed, receipt, sentNewMainIds(newMain));
+            if (session === getSession()) {
+              restoreRequest = null;
+              queueRestore(session, ++restoreEpoch, receipt);
+            }
             return;
           }
           // e.g. {ok:false, reason:'no-document-body'}: keep backing off.
@@ -714,6 +767,8 @@ export function createRefreshLoop({
             }
           }
           setSession(next.session);
+          restoreRequest = null;
+          restoreEpoch++;
           state.reconnects++;
           state.reconnectBackoffMs = reconnectBaseMs;
           state.consecutiveFailures = 0;
@@ -776,7 +831,7 @@ export function createRefreshLoop({
     if (state.consecutiveFailures >= failureThreshold) scheduleReconnect();
   }
 
-  function onTickOk(res, tickNo) {
+  function onTickOk(res, tickNo, session, epoch) {
     // The ids THIS request carried. A receipt may only acknowledge those.
     const sentIds = sentByTick.get(tickNo) || [];
     sentByTick.delete(tickNo);
@@ -786,6 +841,10 @@ export function createRefreshLoop({
     state.consecutiveFailures = 0;
     state.reconnectBackoffMs = reconnectBaseMs;
     if (res && res.ok === false && res.reason === 'not-installed') {
+      if (session === getSession() && epoch === restoreEpoch) {
+        restoreRequest = null;
+        restoreEpoch++;
+      }
       state.notInstalled++;
       state.lastError = 'not-installed';
       logFn(
@@ -797,7 +856,9 @@ export function createRefreshLoop({
     }
     // Only a real receipt removes anything. A resolved promise or an ok:true
     // answer is NOT an acknowledgement.
-    applyNewMainReceipt(feed, res && res.stats && res.stats.newMainSessions, sentIds);
+    const receipt = res?.stats?.newMainSessions;
+    applyNewMainReceipt(feed, receipt, sentIds);
+    if (res?.ok === true && !state.rebooting) queueRestore(session, epoch, receipt);
     // Report the tick that PRODUCED this answer, not the current counter: when
     // the renderer stalls, many requests settle in the same second and using the
     // live counter printed "tick 20" dozens of times.
@@ -811,8 +872,13 @@ export function createRefreshLoop({
   function tick() {
     if (state.stopped) return;
     const tickNo = ++state.ticks;
+    const epoch = restoreEpoch;
+    const request = restoreRequest;
+    restoreRequest = null;
+    let session;
     try {
       db.refresh();
+      session = getSession();
     } catch (e) {
       // Synchronous failure (sqlite locked): same channel. Nothing is observed
       // here: a failed read must not look like progress.
@@ -822,8 +888,8 @@ export function createRefreshLoop({
     // The new-session channel is fed ONLY from a successful read, and it never
     // blocks the colour path: a broken metadata read just makes this round's
     // new payload unavailable, the dots keep flowing.
-    if (feed) observeNewMain(feed, db);
-    const newMain = feed ? feed.payload() : undefined;
+    const restoreIds = request?.session === session ? request.ids : [];
+    const newMain = observeNewMain(feed, db, restoreIds);
     let expression;
     try {
       const activeMeta = typeof db.activeRunningMetadata === 'function' ? db.activeRunningMetadata() : [];
@@ -845,7 +911,7 @@ export function createRefreshLoop({
     if (sentByTick.size > 128) sentByTick.delete(sentByTick.keys().next().value);
     let p;
     try {
-      p = getSession().evaluateWithRetry(expression);
+      p = session.evaluateWithRetry(expression);
     } catch (e) {
       noteFailure('刷新调用同步抛出', e);
       return;
@@ -859,7 +925,7 @@ export function createRefreshLoop({
     // crash: `CDP 超时(30000ms): Runtime.evaluate` after 4590 ticks). There is
     // no branch here that can leave the promise bare.
     Promise.resolve(p)
-      .then((res) => onTickOk(res, tickNo), onTickErr)
+      .then((res) => onTickOk(res, tickNo, session, epoch), onTickErr)
       .catch((e) => {
         logFn('刷新处理链异常:', e && e.message);
       });
@@ -933,9 +999,9 @@ async function main() {
   // advances afterwards. The whole feed (initial bootstrap, every tick, every
   // re-bootstrap) uses this one instance and this one boundary.
   const startedAtMs = Date.now();
-  const feed = createNewMainFeed({ startedAtMs, log });
+  const feed = createNewMainFeed({ startedAtMs, requireThirdObservation: true, log });
 
-  const db = new StatusDb(args.db, { includeAborted: args.showAborted });
+  const db = new StatusDb(args.db, { includeAborted: args.showAborted, startedAtMs });
   // StatusDb's constructor already did one SUCCESSFUL read, so this is the
   // seeding read: it judges nothing and only establishes the baseline.
   observeNewMain(feed, db);
@@ -1036,6 +1102,7 @@ async function main() {
     db,
     bootstrapConfig,
     feed,
+    initialNewMainReceipt: boot?.initial?.newMainSessions,
     log,
     intervalMs: args.interval,
     reconnect: () => reconnectSession(args.port, { log }),

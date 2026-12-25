@@ -37,6 +37,7 @@ function row(over = {}) {
     sessionKind: 'conversation',
     archived: 0,
     visibility: 'visible',
+    sessionSource: 'user',
     ...over,
   };
 }
@@ -486,6 +487,30 @@ console.log('\n=== 18. retire 只收确认态 ===');
     && s2.retired.length === 1 && s2.retired[0].id === 'mvs_rt01'
     && s2.retired[0].reason === 'pending-ttl-expired' && s2.confirmed.length === 0,
     `confirmed=${confirmedRetired} retired=${s2.retired.length}`);
+}
+
+console.log('\n=== 19. 新会话的来源 ===');
+{
+  const d = createNewMainSessionDetector({ startedAtMs: T0 });
+  d.observe([], { observedAtMs: T0 });
+  const rows = [
+    row({ id: 'mvs_manual' }),
+    row({ id: 'mvs_agentmain', sessionSource: 'agent' }),
+    row({ id: 'mvs_scheduled', sessionSource: 'scheduled' }),
+    row({ id: 'mvs_unknown', sessionSource: null }),
+    row({ id: 'mvs_missing', sessionSource: undefined }),
+  ];
+  d.observe(rows, { observedAtMs: T0 + 11 });
+  const result = d.observe(rows, { observedAtMs: T0 + 12 });
+  check('19.1 只确认明确来自用户的独立会话', ids(result.confirmedCandidates).join(',') === 'mvs_manual');
+
+  const changing = row({ id: 'mvs_changing', createdAtMs: T0 + 13 });
+  d.observe([changing], { observedAtMs: T0 + 14 });
+  const agent = d.observe([{ ...changing, sessionSource: 'agent' }], { observedAtMs: T0 + 15 });
+  check('19.2 第一次是用户来源，第二次变成 Agent 时不会确认',
+    agent.confirmedCandidates.length === 0 && agent.rejected['source-changed'] === 1);
+  const restored = d.observe([changing], { observedAtMs: T0 + 16 });
+  check('19.3 变成 Agent 后恢复用户来源也不会重新确认', restored.confirmedCandidates.length === 0);
 }
 
 console.log(`\npass=${pass} fail=${fail}`);

@@ -52,6 +52,7 @@ function srow(over = {}) {
     sessionKind: 'conversation',
     visibility: 'visible',
     archived: 0,
+    sessionSource: 'user',
     ...over,
   };
 }
@@ -179,7 +180,7 @@ console.log('\n=== 5. metadata 不带标题 / 正文 / error ===');
   const m = db.sessionMetadata()[0];
   const keys = Object.keys(m).sort().join(',');
   check('5.1 metadata 字段集合固定',
-    keys === 'archived,createdAtMs,id,parentSessionId,sessionKind,visibility', keys);
+    keys === 'archived,createdAtMs,id,parentSessionId,sessionKind,sessionSource,visibility', keys);
   check('5.2 无 title', !('title' in m));
   check('5.3 无 err / error', !('err' in m) && !('error' in m) && !('error_message' in m));
   check('5.4 无 outcome', !('outcome' in m));
@@ -469,6 +470,56 @@ console.log('\n=== 13. 运行子代理按活跃 task 子会话去重 ===');
   for (const r of rows) if (r.sessionKind === 'task') r.status = 'ended';
   db.refresh();
   check('13.4 task 全部结束后归零，即使后台仍有记录', db.runningSubagents === 0);
+}
+
+console.log('\n=== 14. SQLite v2 会话创建来源 ===');
+{
+  const mem = new DatabaseSync(':memory:');
+  mem.exec(`
+    CREATE TABLE local_runtime_sessions (
+      session_id TEXT, status TEXT, title TEXT, error_message TEXT,
+      created_at_ms INTEGER, parent_session_id TEXT, session_kind TEXT, visibility TEXT,
+      archived INTEGER, record_json TEXT, extra_data_json TEXT, origin_cron_id TEXT
+    );
+    CREATE TABLE local_runtime_session_agent_state (session_id TEXT, terminal_outcome TEXT);
+    CREATE TABLE local_runtime_v2_cron_runs (session_id TEXT);
+    CREATE TABLE local_runtime_cron_session_history (session_id TEXT);
+    CREATE TABLE agents (main_session_id TEXT);
+    INSERT INTO local_runtime_sessions VALUES
+      ('manual', 'idle', NULL, NULL, 1, NULL, 'conversation', 'visible', 0, '{}', '{"origin":"user","sessionOrigin":"local-runtime"}', NULL),
+      ('agent', 'idle', NULL, NULL, 2, NULL, 'conversation', 'visible', 0, '{}', '{"origin":"user","createdBySessionId":"owner"}', NULL),
+      ('legacy-agent', 'idle', NULL, NULL, 3, NULL, 'conversation', 'visible', 0, '{"createdBySessionId":"owner"}', '{"origin":"user"}', NULL),
+      ('registered', 'idle', NULL, NULL, 4, NULL, 'conversation', 'visible', 0, '{}', '{"origin":"user"}', NULL),
+      ('cron-run', 'idle', NULL, NULL, 5, NULL, 'conversation', 'visible', 0, '{}', '{"origin":"user"}', NULL),
+      ('cron-origin', 'idle', NULL, NULL, 6, NULL, 'conversation', 'visible', 0, '{}', '{"origin":"user"}', 'cron-id'),
+      ('legacy-cron', 'idle', NULL, NULL, 7, NULL, 'conversation', 'visible', 0, '{}', '{"origin":"user"}', NULL),
+      ('invalid', 'idle', NULL, NULL, 8, NULL, 'conversation', 'visible', 0, '{}', '{', NULL),
+      ('unknown', 'idle', NULL, NULL, 9, NULL, 'conversation', 'visible', 0, '{}', '{}', NULL),
+      ('unverified-user', 'idle', NULL, NULL, 10, NULL, 'conversation', 'visible', 0, '{}', '{"origin":"user"}', NULL);
+    INSERT INTO agents VALUES ('registered');
+    INSERT INTO local_runtime_v2_cron_runs VALUES ('cron-run');
+    INSERT INTO local_runtime_cron_session_history VALUES ('legacy-cron');
+  `);
+  const db = stubDb();
+  db._stmtSessions = statusDb.prepareSessions(mem);
+  db.refresh();
+  const sources = Object.fromEntries(db.sessionMetadata().map(({ id, sessionSource }) => [id, sessionSource]));
+  check('14.1 v2 显式用户信号', sources.manual === 'user');
+  check('14.2 两处 Agent 创建者标记和 Agent 主会话登记优先',
+    ['agent', 'legacy-agent', 'registered'].every((id) => sources[id] === 'agent'));
+  check('14.3 v2、旧计划运行关联和显式计划来源优先',
+    ['cron-run', 'cron-origin', 'legacy-cron'].every((id) => sources[id] === 'scheduled'));
+  check('14.4 来源不完整或 JSON 损坏均返回未知',
+    sources.invalid === null && sources.unknown === null && sources['unverified-user'] === null);
+  const afterCutoff = statusDb.prepareSessions(mem, { startedAtMs: 5 }).all();
+  check('14.5 启动边界仅跳过旧会话的来源解析，不减少状态行',
+    afterCutoff.length === Object.keys(sources).length
+    && afterCutoff.find((r) => r.id === 'manual').sessionSource === null
+    && afterCutoff.find((r) => r.id === 'cron-run').sessionSource === 'scheduled');
+  mem.exec(`UPDATE local_runtime_sessions SET record_json = '{' WHERE session_id = 'manual'`);
+  const malformed = statusDb.prepareSessions(mem).all().find((r) => r.id === 'manual');
+  check('14.6 同一手动样本若记录 JSON 损坏，则拒绝确认来源', malformed.sessionSource === null);
+  mem.close();
 }
 
 console.log(`\npass=${pass} fail=${fail}`);

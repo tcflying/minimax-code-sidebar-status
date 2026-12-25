@@ -1019,8 +1019,8 @@ function __mmxStatusMain(cfg) {
     cloudState.clear();
   }
 
-  // A separate view, never a second author of the host's pinned order.
-  // Only IDs persist. Titles come from this renderer, never another window.
+  // Super pins persist only their IDs and take titles from this renderer.
+  // Removing one preserves its native pin or uses the host callback to add it.
   var superKey = 'mmxStatusSuperPinsV1';
   var superHidden = new Set(), superUnsaved = false;
   var superIds = [], superTitles = new Map(), superPanel, superPending;
@@ -1380,17 +1380,172 @@ function __mmxStatusMain(cfg) {
 
   function addSuperPin(id) {
     if (superIds.indexOf(id) >= 0) return;
+    ordinaryPinRestores.delete(id);
     superIds.push(id);
     saveSuperPins();
+  }
+
+  var ordinaryPinRestores = new Map();
+  var ORDINARY_PIN_RESTORE_MS = 30000;
+  var ORDINARY_PIN_RESTORE_LIMIT = 32;
+  var ORDINARY_PIN_SIDEBAR = '[data-testid="sidebar-sections"]';
+  var ordinaryPinLastObservation = null;
+
+  function ordinaryPinScopedRows(sidebar) {
+    return Array.from(sidebar.querySelectorAll('[data-session-id]')).filter(function (row) {
+      var boundary = row.closest(ORDINARY_PIN_SIDEBAR);
+      return row.isConnected && (!boundary || boundary === sidebar);
+    });
+  }
+
+  function ordinaryPinLocalRow(row) {
+    var source = row.getAttribute('data-shortcut-session-source');
+    return (!cfg.scope || row.matches(cfg.scope)) && !row.parentElement.closest('[data-session-id]') &&
+      (!source || source === 'local');
+  }
+
+  function ordinaryPinCapability(row, id) {
+    if (!ordinaryPinLocalRow(row)) return null;
+    var target = superTarget(row);
+    if (!target || target.getAttribute('data-shortcut-session-target') !== id) return null;
+    var cap = topmostCapability(row);
+    return cap.available ? cap : null;
+  }
+
+  function sameOrdinaryPinCapability(a, b) {
+    return a.fn === b.fn && a.order === b.order && a.probe === b.probe;
+  }
+
+  function ordinaryPinWitness(rows, id) {
+    var witness = null;
+    for (var i = 0; i < rows.length; i++) {
+      var rowId = bucketsOf(rows[i]);
+      if (!topmostAutoTopId(rowId)) continue;
+      var cap = ordinaryPinCapability(rows[i], rowId);
+      if (!cap) continue;
+      if (witness && !sameOrdinaryPinCapability(witness, cap)) return null;
+      witness = cap;
+    }
+    if (!witness) return null;
+    try { return witness.probe(id, witness.source) ? null : witness; } catch (e) { return null; }
+  }
+
+  // Only an observation newer than the response containing our request can
+  // lend authority to a write. Keep that proof within this refresh pass.
+  function ordinaryPinObservation(payload) {
+    if (!payload || payload.available !== true || !Array.isArray(payload.candidates) ||
+        !Number.isSafeInteger(payload.startedAtMs) || payload.startedAtMs <= 0 ||
+        !Number.isSafeInteger(payload.sequence) || payload.sequence < 0 ||
+        !Number.isSafeInteger(payload.observedAtMs) || payload.observedAtMs < payload.startedAtMs) return null;
+    var last = ordinaryPinLastObservation;
+    if (last && (payload.startedAtMs < last.startedAtMs || (payload.startedAtMs === last.startedAtMs &&
+        (payload.sequence < last.sequence || payload.observedAtMs < last.observedAtMs)))) return null;
+    ordinaryPinLastObservation = { startedAtMs: payload.startedAtMs, sequence: payload.sequence, observedAtMs: payload.observedAtMs };
+    return payload;
   }
 
   function removeSuperPin(id) {
     var index = superIds.indexOf(id);
     if (index < 0) return;
+    // The pinned block and the project blocks are siblings in the host sidebar.
+    var sidebar = superPanel && (superPanel.closest(ORDINARY_PIN_SIDEBAR) || superPanel.parentElement);
     superIds.splice(index, 1);
     superTitles.delete(id);
     saveSuperPins();
     enforceNoAutoExpand();
+    if (!sidebar || !topmostAutoTopId(id) || ordinaryPinRestores.has(id)) return;
+    // A collapsed or hidden native copy still counts, including during rename.
+    if (ordinaryPinScopedRows(sidebar).some(function (row) {
+      return bucketsOf(row) === id && ordinaryPinLocalRow(row) && row.closest('[data-pinned-section]');
+    })) {
+      finishOrdinaryPinRestore(id);
+      return;
+    }
+    ordinaryPinRestores.set(id, { sidebar: sidebar, until: Date.now() + ORDINARY_PIN_RESTORE_MS, sent: false });
+    scheduleApply();
+  }
+
+  function restoreOrdinaryPinsTick(delivery) {
+    var requested = [];
+    var observation = ordinaryPinObservation(delivery);
+    if (!ordinaryPinRestores.size) return requested;
+    var paused = superStartPaused();
+    var eligible = observation && Array.isArray(observation.restoreEligible) && observation.restoreEligible.length <= ORDINARY_PIN_RESTORE_LIMIT
+      ? new Set(observation.restoreEligible) : new Set();
+    var rowsBySidebar = new Map();
+    ordinaryPinRestores.forEach(function (request, id) {
+      var sidebar = request.sidebar;
+      if (!sidebar.isConnected || Date.now() >= request.until || superIds.indexOf(id) >= 0) {
+        ordinaryPinRestores.delete(id);
+        return;
+      }
+      if (delivery !== undefined && !observation) request.offered = null;
+      var all = rowsBySidebar.get(sidebar);
+      if (!all) {
+        all = ordinaryPinScopedRows(sidebar);
+        rowsBySidebar.set(sidebar, all);
+      }
+      var rows = all.filter(function (row) { return bucketsOf(row) === id; });
+      var cap = null;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        if (ordinaryPinLocalRow(row) && row.closest('[data-pinned-section]')) {
+          finishOrdinaryPinRestore(id);
+          return;
+        }
+        var current = ordinaryPinCapability(row, id);
+        if (!current) continue;
+        if (cap && !sameOrdinaryPinCapability(cap, current)) return;
+        cap = current;
+      }
+      var mayRequest = !rows.length && !request.sent;
+      var offered = request.offered;
+      if (mayRequest && sidebar.matches(ORDINARY_PIN_SIDEBAR) && !cfg.scope && observation && offered &&
+          offered.startedAtMs === observation.startedAtMs && offered.sequence < observation.sequence &&
+          eligible.has(id) && !paused && !hostCallBusy() && !hostPassUsed) {
+        cap = ordinaryPinWitness(all, id);
+      }
+      if (cap && steadyRawIndex(cap, id) >= 0) {
+        finishOrdinaryPinRestore(id);
+        return;
+      }
+      var lockSlot = cap && !paused && !request.sent ? topmostLockSlot(cap) : null;
+      var ticket = lockSlot && !lockSlot.blocked ? hostCallTake() : null;
+      if (!ticket) {
+        if (mayRequest && requested.length < ORDINARY_PIN_RESTORE_LIMIT) requested.push(id);
+        return;
+      }
+      request.sent = true;
+      var result;
+      try {
+        result = cap.fn(id, true, topmostTargetSlot(cap, [], id, lockSlot));
+      } catch (e) {
+        hostCallRelease(ticket);
+        return;
+      }
+      // Even if the host is slow or fails, never send this request twice. A
+      // late retry could race the user's own subsequent unpin.
+      Promise.resolve(result).then(function (pinned) {
+        if (!hostCallRelease(ticket)) return;
+        if (pinned === true && ordinaryPinRestores.get(id) === request) finishOrdinaryPinRestore(id);
+        scheduleApply();
+      }, function () {
+        hostCallRelease(ticket);
+      });
+    });
+    if (observation) {
+      requested.forEach(function (id) { ordinaryPinRestores.get(id).offered = ordinaryPinLastObservation; });
+    }
+    return requested;
+  }
+
+  function finishOrdinaryPinRestore(id) {
+    ordinaryPinRestores.delete(id);
+    // Both actions may refer to the same id. The explicit removal takes
+    // precedence and its restored native slot is enough to acknowledge it.
+    if (newMainState.current.some(function (candidate) { return candidate.id === id; })) {
+      newMainState.records[id] = { status: 'done', reason: 'ordinary-pin-restored' };
+    }
   }
 
   function saveSuperPins() {
@@ -1652,6 +1807,7 @@ function __mmxStatusMain(cfg) {
   }
 
   function disposeSuperPins() {
+    ordinaryPinRestores.clear();
     cancelSuperDrag();
     superEndEdit(true);
     superHidden.forEach(function (row) { row.removeAttribute('data-mmx-super-source'); });
@@ -2170,6 +2326,8 @@ function __mmxStatusMain(cfg) {
 
   function apply() {
     if (disposed) return { rows: 0, painted: 0, matched: 0, removed: 0, skipped: 'disposed' };
+    var newMainDelivery = newMainState.restoreDelivery;
+    newMainState.restoreDelivery = undefined;
     var map = cfg.status || {};
     var scope = cfg.scope ? document.querySelectorAll(cfg.scope) : null;
     var rows = document.querySelectorAll('[data-session-id]');
@@ -2342,10 +2500,12 @@ function __mmxStatusMain(cfg) {
     // 新会话补进置顶区。同一趟仍受同一把 hostCallTake 约束，最多一次宿主写；
     // 前面的规则先拿闸时本段下一趟再续。
     newMainSessionsTick();
+    var restoreRequested = restoreOrdinaryPinsTick(newMainDelivery);
     } finally {
       hostPassDepth--;
     }
     stats.newMainSessions = newMainSessionsReceipt();
+    if (restoreRequested.length) stats.newMainSessions.restoreRequested = restoreRequested;
     if (typeof syncSuperPins === 'function') syncSuperPins(scope ? undefined : countSummary);
     syncSidebarNav();
     updateSummary(stats.runningOnScreen, stats.waitingOnScreen, stats.runningSubagents);
@@ -4009,6 +4169,7 @@ function __mmxStatusMain(cfg) {
     current: [],
     records: Object.create(null),
     priorityId: '',
+    restoreDelivery: undefined,
     stats: {
       payloads: 0, calls: 0, landed: 0, alreadyTop: 0, ignored: 0,
       stale: 0, deferred: 0, refused: 0, failed: 0, lastId: '', lastReason: '',
@@ -4016,6 +4177,9 @@ function __mmxStatusMain(cfg) {
   };
 
   function newMainSessionsAccept(payload) {
+    // apply() takes this delivery once. Later animation or timer passes cannot
+    // reuse the proof even when the last daemon configuration is still cached.
+    newMainState.restoreDelivery = payload;
     if (!payload || typeof payload !== 'object') return;
     var started = payload.startedAtMs;
     if (!Number.isSafeInteger(started) || started <= 0) return;
@@ -4111,6 +4275,8 @@ function __mmxStatusMain(cfg) {
     for (var i = 0; i < st.current.length; i++) {
       var cand = st.current[i];
       var id = cand.id;
+      // An explicit super-pin removal for this id owns its ordinary slot.
+      if (typeof ordinaryPinRestores !== 'undefined' && ordinaryPinRestores.has(id)) continue;
       var rec = st.records[id];
       if (!rec) {
         rec = st.records[id] = {
@@ -7439,8 +7605,7 @@ function __mmxStatusMain(cfg) {
         cfg.sideChatSessionIds = nextSideChatSessionIds;
       }
       // 第三参：daemon 下发的活跃运行元数据，存进 cfg 供 apply() 转发给上浮段。
-      // 第二参 newMainSessions 页面侧照旧不读（new-main 语义不动）。
-      // 2026-12-20 更新：第二参已接入 newMainSessionsTick 自动置顶，旧行为不再成立。
+      // 第二参承载新建置顶候选，以及缺行恢复所需的当趟资格证明。
       if (newMainSessions !== undefined) {
         newMainSessionsAccept(newMainSessions);
         cfg.newMainSessions = newMainSessions;

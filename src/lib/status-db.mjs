@@ -146,7 +146,8 @@ export function bucketFor({ status, terminalOutcome, hasErrorMessage, includeAbo
  * this moment, and it never answers "what was this session before" -- there
  * is no history here to answer that from.
  */
-export const SESSIONS_SQL = `
+function sessionsSql(sessionSource = 'NULL') {
+  return `
       SELECT s.session_id        AS id,
              s.status            AS status,
              s.title             AS title,
@@ -156,12 +157,55 @@ export const SESSIONS_SQL = `
              s.parent_session_id AS parentSessionId,
              s.session_kind      AS sessionKind,
              s.visibility        AS visibility,
-             s.archived          AS archived
+             s.archived          AS archived,
+             ${sessionSource}    AS sessionSource
         FROM local_runtime_sessions s
         LEFT JOIN local_runtime_session_agent_state a
                ON a.session_id = s.session_id
        WHERE s.archived = 0
     `;
+}
+
+export const SESSIONS_SQL = sessionsSql();
+
+/** Prepare status and source together so both come from the same SQLite read. */
+export function prepareSessions(db, { startedAtMs = 0 } = {}) {
+  if (!Number.isSafeInteger(startedAtMs)) throw new TypeError('startedAtMs must be an integer timestamp');
+  const columns = db.prepare('SELECT name FROM pragma_table_info(?)');
+  const sessionColumns = new Set(columns.all('local_runtime_sessions').map(({ name }) => name));
+  const hasColumn = (table, column) => columns.all(table).some(({ name }) => name === column);
+  if (!['record_json', 'extra_data_json', 'origin_cron_id'].every((name) => sessionColumns.has(name)) ||
+      !hasColumn('local_runtime_v2_cron_runs', 'session_id') ||
+      !hasColumn('agents', 'main_session_id')) {
+    // Older schemas can still supply status, but cannot establish creation source.
+    return db.prepare(SESSIONS_SQL);
+  }
+  const legacyCron = hasColumn('local_runtime_cron_session_history', 'session_id')
+    ? 'OR s.session_id IN (SELECT session_id FROM local_runtime_cron_session_history)' : '';
+  // SQLite evaluates CASE lazily. Guard JSON extraction and keep raw values out
+  // of the returned rows. A checked origin of 'user' is necessary because both
+  // Agent-created and scheduled conversations may also carry that origin.
+  const extra = `CASE WHEN json_valid(s.extra_data_json) THEN s.extra_data_json END`;
+  const record = `CASE WHEN json_valid(s.record_json) THEN s.record_json END`;
+  const extraOrigin = `json_extract(${extra}, '$.origin')`;
+  const recordOrigin = `json_extract(${record}, '$.origin')`;
+  return db.prepare(sessionsSql(`CASE
+    WHEN s.created_at_ms IS NULL OR s.created_at_ms < ${startedAtMs} THEN NULL
+    WHEN s.session_kind IS NOT 'conversation' OR s.visibility IS NOT 'visible'
+      OR coalesce(s.parent_session_id, '') != '' THEN NULL
+    WHEN coalesce(s.origin_cron_id, '') != ''
+      OR s.session_id IN (SELECT session_id FROM local_runtime_v2_cron_runs)
+      ${legacyCron} THEN 'scheduled'
+    WHEN s.session_id IN (SELECT main_session_id FROM agents)
+      OR json_type(${extra}, '$.createdBySessionId') <> 'null'
+      OR json_type(${record}, '$.createdBySessionId') <> 'null' THEN 'agent'
+    WHEN (${extra}) IS NOT NULL AND (${record}) IS NOT NULL
+      AND coalesce(json_extract(${extra}, '$.sessionOrigin'),
+                   json_extract(${record}, '$.sessionOrigin')) = 'local-runtime'
+      AND coalesce(${extraOrigin}, ${recordOrigin}) = 'user'
+      AND coalesce(${recordOrigin}, 'user') = 'user' THEN 'user'
+    ELSE NULL END`));
+}
 
 /**
  * Hidden side chats are branch sessions that the sidebar never draws. The ORIGIN
@@ -182,7 +226,7 @@ export const SIDE_CHAT_SQL = `
     `;
 
 export class StatusDb {
-  constructor(dbPath = DEFAULT_DB, { includeAborted = false } = {}) {
+  constructor(dbPath = DEFAULT_DB, { includeAborted = false, startedAtMs } = {}) {
     this.path = dbPath;
     this.includeAborted = includeAborted;
     if (!fs.existsSync(dbPath)) {
@@ -190,7 +234,7 @@ export class StatusDb {
     }
     // readOnly: true -> opens with SQLITE_OPEN_READONLY, safe while the app runs.
     this.db = new DatabaseSync(dbPath, { readOnly: true });
-    this._stmtSessions = this.db.prepare(SESSIONS_SQL);
+    this._stmtSessions = prepareSessions(this.db, { startedAtMs });
     this._stmtSideChat = this.db.prepare(SIDE_CHAT_SQL);
     // ---- waiting overlay: two indexed, owner-scoped lookups -------------
     // refresh() runs every 2.5s against the user's LIVE database, so both
@@ -416,6 +460,7 @@ export class StatusDb {
         sessionKind: row.sessionKind,
         visibility: row.visibility,
         archived: row.archived,
+        sessionSource: row.sessionSource ?? null,
       });
     }
 
@@ -609,7 +654,7 @@ export class StatusDb {
    * snapshot alone cannot tell a new session from an old one.
    *
    * Each entry carries metadata columns ONLY: id, createdAtMs,
-   * parentSessionId, sessionKind, visibility, archived. No title, no error
+   * parentSessionId, sessionKind, visibility, archived, sessionSource. No title, no error
    * message, no body. Nothing here is classified: a root session, a child and
    * a task all look exactly like what the database says. A missing or NULL
    * database value stays NULL -- converting it here would be guessing.
